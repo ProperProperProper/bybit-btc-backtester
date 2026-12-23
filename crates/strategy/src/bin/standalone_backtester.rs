@@ -96,9 +96,6 @@ fn winning_ema_periods(report: &StagedResearchReport) -> (usize, usize) {
             cls.long_params.safety_ema_slow,
         );
     }
-    if let Some(c) = tr_strategy::select_winning_candidate(report) {
-        return (c.params.safety_ema_fast, c.params.safety_ema_slow);
-    }
     (12, 26)
 }
 
@@ -145,31 +142,20 @@ fn history_log_path() -> PathBuf {
 }
 
 fn append_history_entry(report: &StagedResearchReport) {
-    let entry = if let Some(cls) = report.combined_long_short.as_ref() {
-        BacktestHistoryEntry {
-            ts: chrono::Utc::now().timestamp(),
-            run_id: report.run_id.clone(),
-            winning_candidate_id: format!(
-                "combined:{}+{}",
-                cls.best_long_candidate_id, cls.best_short_candidate_id
-            ),
-            total_return_pct: cls.result.total_return_pct,
-            max_drawdown: cls.result.max_drawdown,
-            win_rate: cls.result.win_rate,
-            trades: cls.result.trades.len(),
-        }
-    } else if let Some(winner) = tr_strategy::select_winning_candidate(report) {
-        BacktestHistoryEntry {
-            ts: chrono::Utc::now().timestamp(),
-            run_id: report.run_id.clone(),
-            winning_candidate_id: winner.candidate_id.clone(),
-            total_return_pct: winner.result.total_return_pct,
-            max_drawdown: winner.result.max_drawdown,
-            win_rate: winner.result.win_rate,
-            trades: winner.result.trades.len(),
-        }
-    } else {
+    let Some(cls) = report.combined_long_short.as_ref() else {
         return;
+    };
+    let entry = BacktestHistoryEntry {
+        ts: chrono::Utc::now().timestamp(),
+        run_id: report.run_id.clone(),
+        winning_candidate_id: format!(
+            "combined:{}+{}",
+            cls.best_long_candidate_id, cls.best_short_candidate_id
+        ),
+        total_return_pct: cls.result.total_return_pct,
+        max_drawdown: cls.result.max_drawdown,
+        win_rate: cls.result.win_rate,
+        trades: cls.result.trades.len(),
     };
     let path = history_log_path();
     if let Some(parent) = path.parent() {
@@ -333,10 +319,31 @@ fn start(state: Arc<Mutex<AppState>>, db: PathBuf) {
                 let id = report.run_id.clone();
                 let mut jepa_analysis = None;
                 let mut bag_count = s.strategy_bag_count;
-                if let Some(winner) = tr_strategy::select_winning_candidate(&report) {
-                    let analysis = tr_strategy::analyze_winner_with_jepa(&id, winner, &candles);
+                if let Some(cls) = report.combined_long_short.as_ref() {
+                    let combined_candidate = tr_strategy::StagedCandidateReport {
+                        candidate_id: format!(
+                            "combined:{}+{}",
+                            cls.best_long_candidate_id, cls.best_short_candidate_id
+                        ),
+                        generation_seed: 0,
+                        strategy_spec_hash: String::new(),
+                        parent_candidate_ids: vec![
+                            cls.best_long_candidate_id.clone(),
+                            cls.best_short_candidate_id.clone(),
+                        ],
+                        params: cls.long_params.clone(),
+                        result: cls.result.clone(),
+                        robustness_result: None,
+                        selected_as_finalist: true,
+                        jepa_risk_score: None,
+                        jepa_risk_directive: None,
+                        family: tr_strategy::staged_research::CandidateFamily::Custom,
+                    };
+                    let analysis =
+                        tr_strategy::analyze_winner_with_jepa(&id, &combined_candidate, &candles);
                     let bag_path = strategy_bag_path(&db);
-                    if let Ok(bag) = tr_strategy::update_strategy_bag(&bag_path, &analysis, winner)
+                    if let Ok(bag) =
+                        tr_strategy::update_strategy_bag(&bag_path, &analysis, &combined_candidate)
                     {
                         bag_count = bag.entries.len();
                     }
@@ -503,25 +510,22 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<AppState>>, db: PathBuf) -> Re
                                     | tr_strategy::alternative_grid::AlternativeGridEventKind::FullExit
                             )
                         });
-                        let active_dir = r
-                            .open_position
-                            .as_ref()
-                            .map(|p| p.direction)
-                            .or_else(|| {
+                        let active_dir =
+                            r.open_position.as_ref().map(|p| p.direction).or_else(|| {
                                 r.result
                                     .trades
                                     .last()
                                     .and_then(|t| t.strategy_snapshot.as_ref())
                                     .map(|snap| snap.params.direction)
-                            })
-                            .unwrap_or(tr_strategy::TradeDirection::Long);
+                            });
                         let long_signal =
-                            is_entry && active_dir == tr_strategy::TradeDirection::Long;
+                            is_entry && active_dir == Some(tr_strategy::TradeDirection::Long);
                         let short_signal =
-                            is_entry && active_dir == tr_strategy::TradeDirection::Short;
+                            is_entry && active_dir == Some(tr_strategy::TradeDirection::Short);
                         let direction_str = match active_dir {
-                            tr_strategy::TradeDirection::Long => "long",
-                            tr_strategy::TradeDirection::Short => "short",
+                            Some(tr_strategy::TradeDirection::Long) => "long",
+                            Some(tr_strategy::TradeDirection::Short) => "short",
+                            None => "flat",
                         };
                         reply(
                             stream,
@@ -588,19 +592,12 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<AppState>>, db: PathBuf) -> Re
             match (&s.report, s.candles.is_empty()) {
                 (Some(report), false) => {
                     let (fast_period, slow_period) = winning_ema_periods(report);
-                    let winning_candidate_id = report
-                        .combined_long_short
-                        .as_ref()
-                        .map(|cls| {
-                            format!(
-                                "combined:{}+{}",
-                                cls.best_long_candidate_id, cls.best_short_candidate_id
-                            )
-                        })
-                        .or_else(|| {
-                            tr_strategy::select_winning_candidate(report)
-                                .map(|c| c.candidate_id.clone())
-                        });
+                    let winning_candidate_id = report.combined_long_short.as_ref().map(|cls| {
+                        format!(
+                            "combined:{}+{}",
+                            cls.best_long_candidate_id, cls.best_short_candidate_id
+                        )
+                    });
                     let closes: Vec<f64> = s.candles.iter().map(|b| b.close).collect();
                     let ema_fast = compute_ema(&closes, fast_period);
                     let ema_slow = compute_ema(&closes, slow_period);

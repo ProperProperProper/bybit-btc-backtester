@@ -950,19 +950,17 @@ pub fn save_equation_winning_strategy(
     Ok(())
 }
 
-/// Persist the long-only winner. The legacy short arguments remain in the
-/// signature for source compatibility with older callers, but are ignored and
-/// never serialized.
+/// Persist a combined Long+Short winning strategy pair and its combined result.
 #[allow(clippy::too_many_arguments)]
 pub fn save_unified_strategy_pair(
     root: &Path,
     symbol: &str,
     interval: usize,
     long_params: &StrategyParams,
-    _short_params: &StrategyParams,
-    _combined: &BacktestResult,
+    short_params: &StrategyParams,
+    combined: &BacktestResult,
     long_result: &BacktestResult,
-    _short_result: &BacktestResult,
+    short_result: &BacktestResult,
     rank: usize,
     source: &str,
 ) -> Result<()> {
@@ -971,22 +969,27 @@ pub fn save_unified_strategy_pair(
         "refusing promotion record without a long-direction result"
     );
     anyhow::ensure!(
+        short_result.params.direction == crate::model::TradeDirection::Short,
+        "refusing promotion record without a short-direction result"
+    );
+    anyhow::ensure!(
         long_result.params == *long_params,
-        "promotion record parameters do not match tested result parameters"
+        "promotion record long parameters do not match tested result parameters"
+    );
+    anyhow::ensure!(
+        short_result.params == *short_params,
+        "promotion record short parameters do not match tested result parameters"
     );
     anyhow::ensure!(
         long_result.symbol == symbol && long_result.interval == interval,
-        "promotion record identity does not match tested result"
+        "promotion record long identity does not match tested result"
     );
-    // A unified record has historically duplicated the long result in its
-    // Combined row. Keep that invariant explicit so loaders cannot activate a
-    // record whose two durable rows describe different strategies.
     anyhow::ensure!(
-        _combined.symbol == symbol && _combined.interval == interval,
+        combined.symbol == symbol && combined.interval == interval,
         "promotion record combined identity does not match"
     );
     anyhow::ensure!(
-        _short_result.symbol == symbol && _short_result.interval == interval,
+        short_result.symbol == symbol && short_result.interval == interval,
         "promotion record short identity does not match"
     );
     anyhow::ensure!(
@@ -996,14 +999,30 @@ pub fn save_unified_strategy_pair(
                 long_result.interval,
                 &long_result.params
             ),
-        "promotion candidate fingerprint mismatch"
+        "promotion long candidate fingerprint mismatch"
+    );
+    anyhow::ensure!(
+        candidate_fingerprint(symbol, interval, short_params)
+            == candidate_fingerprint(
+                &short_result.symbol,
+                short_result.interval,
+                &short_result.params
+            ),
+        "promotion short candidate fingerprint mismatch"
     );
     let mut conn = open_param_db(root)?;
     let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let created_at = chrono::Utc::now().timestamp();
-    let params_json = serde_json::to_string(long_params)?;
-    let result_json = serde_json::to_string(long_result)?;
-    for direction in ["Long", "Combined"] {
+    let long_params_json = serde_json::to_string(long_params)?;
+    let short_params_json = serde_json::to_string(short_params)?;
+    let long_result_json = serde_json::to_string(long_result)?;
+    let short_result_json = serde_json::to_string(short_result)?;
+    let combined_result_json = serde_json::to_string(combined)?;
+    for (direction, params_json, result_json) in [
+        ("Long", &long_params_json, &long_result_json),
+        ("Short", &short_params_json, &short_result_json),
+        ("Combined", &long_params_json, &combined_result_json),
+    ] {
         transaction.execute(
             "INSERT INTO winning_strategies(symbol,interval,direction,rank,source,params_json,result_json,created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -1014,42 +1033,45 @@ pub fn save_unified_strategy_pair(
     Ok(())
 }
 
-/// Persist the latest long-only research result for charting/audit.
+/// Persist the latest combined Long+Short research result for charting/audit.
 #[allow(clippy::too_many_arguments)]
 pub fn save_unified_strategy_audit(
     root: &Path,
     symbol: &str,
     interval: usize,
     long_params: &StrategyParams,
-    _short_params: &StrategyParams,
-    _combined: &BacktestResult,
+    short_params: &StrategyParams,
+    combined: &BacktestResult,
     long_result: &BacktestResult,
-    _short_result: &BacktestResult,
+    short_result: &BacktestResult,
 ) -> Result<()> {
-    let conn = open_param_db(root)?;
+    let mut conn = open_param_db(root)?;
+    let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let created_at = chrono::Utc::now().timestamp();
-    conn.execute(
-        "INSERT INTO winning_strategies(symbol,interval,direction,rank,source,params_json,result_json,created_at)
-         VALUES (?1,?2,'Long',0,'long_only_audit',?3,?4,?5)",
-        params![
-            symbol,
-            interval as i64,
-            serde_json::to_string(long_params)?,
-            serde_json::to_string(long_result)?,
-            created_at
-        ],
-    )?;
-    conn.execute(
-        "INSERT INTO winning_strategies(symbol,interval,direction,rank,source,params_json,result_json,created_at)
-         VALUES (?1,?2,'Combined',0,'unified_long_short_audit',?3,?4,?5)",
-        params![
-            symbol,
-            interval as i64,
-            serde_json::to_string(long_params)?,
-            serde_json::to_string(long_result)?,
-            created_at,
-        ],
-    )?;
+    let long_params_json = serde_json::to_string(long_params)?;
+    let short_params_json = serde_json::to_string(short_params)?;
+    let long_result_json = serde_json::to_string(long_result)?;
+    let short_result_json = serde_json::to_string(short_result)?;
+    let combined_result_json = serde_json::to_string(combined)?;
+    for (direction, params_json, result_json) in [
+        ("Long", &long_params_json, &long_result_json),
+        ("Short", &short_params_json, &short_result_json),
+        ("Combined", &long_params_json, &combined_result_json),
+    ] {
+        transaction.execute(
+            "INSERT INTO winning_strategies(symbol,interval,direction,rank,source,params_json,result_json,created_at)
+             VALUES (?1,?2,?3,0,'unified_long_short_audit',?4,?5,?6)",
+            params![
+                symbol,
+                interval as i64,
+                direction,
+                params_json,
+                result_json,
+                created_at
+            ],
+        )?;
+    }
+    transaction.commit()?;
     Ok(())
 }
 
@@ -1136,8 +1158,7 @@ impl StagedPromotionEvidence {
     }
 }
 
-/// Loads the long-only winner. The tuple return is retained for old callers;
-/// both values are the persisted long parameters and no short row is read.
+/// Loads the combined Long+Short winning parameter pair for an exact interval.
 pub fn load_unified_promoted_params(
     root: &Path,
     symbol: &str,
@@ -1148,11 +1169,10 @@ pub fn load_unified_promoted_params(
         .then_some((long, short))
 }
 
-/// Loads the newest long-only winner for the symbol. The compatibility tuple
-/// repeats the long parameters; no short parameters are persisted or loaded.
+/// Loads the newest combined Long+Short winner for the symbol.
 ///
 /// This is intentionally not interval-selected: the latest persisted winner
-/// is the source of truth for paper trading.  Incomplete or invalid batches
+/// is the source of truth for paper trading. Incomplete or invalid batches
 /// are skipped so a transient/legacy row can never activate a one-sided
 /// strategy.
 pub fn load_latest_unified_promoted_with_created_at(
@@ -1161,45 +1181,62 @@ pub fn load_latest_unified_promoted_with_created_at(
 ) -> Option<(usize, StrategyParams, StrategyParams, BacktestResult, i64)> {
     let conn = open_param_db(root).ok()?;
     let cutoff = chrono::Utc::now().timestamp() - 24 * 60 * 60;
-    // A Combined row closes a batch. Match its preceding Long row within
-    // that batch even when consecutive writes have the same timestamp.
+    // A Combined row closes a batch. Match its preceding Long and Short rows
+    // within that batch even when consecutive writes have the same timestamp.
     let mut stmt = conn
         .prepare(
-            "SELECT c.created_at,c.interval,l.params_json,l.result_json,c.result_json
-         FROM winning_strategies c JOIN winning_strategies l ON l.id = (
+            "SELECT c.created_at,c.interval,l.params_json,s.params_json,l.result_json,s.result_json,c.result_json
+         FROM winning_strategies c
+         JOIN winning_strategies l ON l.id = (
              SELECT MAX(p.id) FROM winning_strategies p
              WHERE p.id<c.id AND p.symbol=c.symbol AND p.interval=c.interval
                AND p.source=c.source AND p.rank=c.rank AND p.created_at=c.created_at
-               AND p.direction IN ('Long','Combined'))
+               AND p.direction='Long')
+         JOIN winning_strategies s ON s.id = (
+             SELECT MAX(p.id) FROM winning_strategies p
+             WHERE p.id<c.id AND p.symbol=c.symbol AND p.interval=c.interval
+               AND p.source=c.source AND p.rank=c.rank AND p.created_at=c.created_at
+               AND p.direction='Short')
          WHERE c.symbol=?1 AND c.source IN ('unified_long_short_winner','staged_full_window')
-           AND c.created_at>=?2 AND c.direction='Combined' AND l.direction='Long'
+           AND c.created_at>=?2 AND c.direction='Combined'
          ORDER BY c.created_at DESC,c.id DESC",
         )
         .ok()?;
     let mut rows = stmt.query(params![symbol, cutoff]).ok()?;
     while let Some(row) = rows.next().ok()? {
         let interval = usize::try_from(row.get::<_, i64>(1).ok()?).ok()?;
+        let parse_params = |index| {
+            serde_json::from_str::<StrategyParams>(row.get_ref(index).ok()?.as_str().ok()?).ok()
+        };
         let parse_result = |index| {
             serde_json::from_str::<BacktestResult>(row.get_ref(index).ok()?.as_str().ok()?).ok()
         };
-        let (Some(long), Some(combined)) = (parse_result(3), parse_result(4)) else {
+        let (Some(long_params), Some(short_params)) = (parse_params(2), parse_params(3)) else {
             continue;
         };
-        let Ok(params) =
-            serde_json::from_str::<StrategyParams>(row.get_ref(2).ok()?.as_str().ok()?)
+        let (Some(long), Some(short), Some(combined)) =
+            (parse_result(4), parse_result(5), parse_result(6))
         else {
             continue;
         };
         if interval == 30
-            && params.direction == crate::model::TradeDirection::Long
-            && long.params == params
-            && [&long, &combined].iter().all(|r| {
+            && long_params.direction == crate::model::TradeDirection::Long
+            && short_params.direction == crate::model::TradeDirection::Short
+            && long.params == long_params
+            && short.params == short_params
+            && [&long, &short, &combined].iter().all(|r| {
                 r.symbol == symbol
                     && r.interval == interval
                     && crate::optimizer::is_promotion_eligible(r)
             })
         {
-            return Some((interval, params.clone(), params, combined, row.get(0).ok()?));
+            return Some((
+                interval,
+                long_params,
+                short_params,
+                combined,
+                row.get(0).ok()?,
+            ));
         }
     }
     None
@@ -1215,7 +1252,7 @@ pub fn load_latest_unified_promoted(
         .map(|(interval, long, short, result, _created_at)| (interval, long, short, result))
 }
 
-/// Loads the newest long-only result. The compatibility tuple repeats it.
+/// Loads the newest paired Long and Short directional results.
 pub fn load_latest_unified_directional_results(
     root: &Path,
     symbol: &str,
@@ -1224,16 +1261,32 @@ pub fn load_latest_unified_directional_results(
     let cutoff = chrono::Utc::now().timestamp() - 24 * 60 * 60;
     let mut stmt = conn
         .prepare(
-            "SELECT created_at,direction,result_json FROM winning_strategies
-             WHERE symbol=?1 AND source IN ('unified_long_short_winner','staged_full_window','long_only_audit') AND direction='Long' AND created_at>=?2
-             ORDER BY created_at DESC,id DESC",
+            "SELECT l.result_json, s.result_json
+             FROM winning_strategies c
+             JOIN winning_strategies l ON l.id = (
+                 SELECT MAX(p.id) FROM winning_strategies p
+                 WHERE p.id<c.id AND p.symbol=c.symbol AND p.interval=c.interval
+                   AND p.source=c.source AND p.rank=c.rank AND p.created_at=c.created_at
+                   AND p.direction='Long')
+             JOIN winning_strategies s ON s.id = (
+                 SELECT MAX(p.id) FROM winning_strategies p
+                 WHERE p.id<c.id AND p.symbol=c.symbol AND p.interval=c.interval
+                   AND p.source=c.source AND p.rank=c.rank AND p.created_at=c.created_at
+                   AND p.direction='Short')
+             WHERE c.symbol=?1
+               AND c.source IN ('unified_long_short_winner','staged_full_window','unified_long_short_audit')
+               AND c.direction='Combined'
+               AND c.created_at>=?2
+             ORDER BY c.created_at DESC, c.id DESC
+             LIMIT 1",
         )
         .ok()?;
-    let raw: String = stmt
-        .query_row(params![symbol, cutoff], |row| row.get(2))
+    let (long_raw, short_raw): (String, String) = stmt
+        .query_row(params![symbol, cutoff], |row| Ok((row.get(0)?, row.get(1)?)))
         .ok()?;
-    let long: BacktestResult = serde_json::from_str(&raw).ok()?;
-    Some((long.clone(), long))
+    let long: BacktestResult = serde_json::from_str(&long_raw).ok()?;
+    let short: BacktestResult = serde_json::from_str(&short_raw).ok()?;
+    Some((long, short))
 }
 
 /// Loads the best currently persisted, promotion-qualified BTCUSDT result.
@@ -1620,27 +1673,17 @@ pub fn load_symbol_strategy(root: &Path, symbol: &str) -> Result<SymbolPaperConf
         config.symbol = tr_data::BYBIT_SYMBOL.to_string();
         config.mode = "PAPER".to_string();
         config.interval = STRATEGY_INTERVALS[0];
-        // Long-only storage rule: discard any legacy short parameters and
-        // rewrite only when the canonical content actually changed.
-        if config != original
-            || serde_json::from_str::<serde_json::Value>(&content)
-                .ok()
-                .and_then(|value| value.get("short_params").cloned())
-                .is_some()
-        {
+        // Rewrite only when the canonical content actually changed.
+        if config != original {
             let _ = save_symbol_strategy(root, &config);
         }
         Ok(config)
     } else {
-        let long_params = StrategyParams {
-            direction: crate::model::TradeDirection::Long,
-            ..StrategyParams::default()
-        };
         Ok(SymbolPaperConfig {
             symbol: tr_data::BYBIT_SYMBOL.to_string(),
             interval: STRATEGY_INTERVALS[0],
             mode: "PAPER".to_string(),
-            params: long_params,
+            params: StrategyParams::default(),
             alternative_params: None,
             campaign_replay_origin_ts: None,
             campaign_replay_activation_ts: None,
@@ -1660,11 +1703,7 @@ pub fn save_symbol_strategy(root: &Path, config: &SymbolPaperConfig) -> Result<(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut value = serde_json::to_value(&canonical)?;
-    if let Some(object) = value.as_object_mut() {
-        object.remove("short_params");
-    }
-    let content = serde_json::to_string_pretty(&value)?;
+    let content = serde_json::to_string_pretty(&canonical)?;
     if std::fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
         atomic_write(&path, content.as_bytes())?;
     }
@@ -1881,19 +1920,26 @@ mod profitable_seed_tests {
         let _ = std::fs::remove_dir_all(&root);
         let symbol = tr_data::BYBIT_SYMBOL;
         let params = StrategyParams::default();
+        let short_params = StrategyParams {
+            direction: crate::model::TradeDirection::Short,
+            ..StrategyParams::default()
+        };
         let mut result = qualified_winner(&params);
+        let mut short_result = qualified_winner(&short_params);
         result.trades[0].net_pnl = -0.5;
+        short_result.trades[0].net_pnl = -0.5;
         for ret in [2.0, 3.0, -1.0] {
             result.total_return_pct = ret;
+            short_result.total_return_pct = ret;
             save_unified_strategy_pair(
                 &root,
                 symbol,
                 30,
                 &params,
-                &params,
+                &short_params,
                 &result,
                 &result,
-                &result,
+                &short_result,
                 0,
                 "staged_full_window",
             )
@@ -1906,15 +1952,18 @@ mod profitable_seed_tests {
                 [chrono::Utc::now().timestamp()],
             )
             .unwrap();
-        let (_, _, _, replay) = load_latest_unified_promoted(&root, symbol).unwrap();
+        let (_, loaded_long, loaded_short, replay) =
+            load_latest_unified_promoted(&root, symbol).unwrap();
         result.total_return_pct = 3.0;
         assert_eq!(
             serde_json::to_vec(&replay).unwrap(),
             serde_json::to_vec(&result).unwrap()
         );
+        assert_eq!(loaded_long, params);
+        assert_eq!(loaded_short, short_params);
         assert_eq!(
-            load_unified_promoted_params(&root, symbol, 30).unwrap().0,
-            params
+            load_unified_promoted_params(&root, symbol, 30).unwrap(),
+            (params, short_params)
         );
         assert_eq!(load_promoted_stats(&root, symbol).unwrap().return_pct, 3.0);
         std::fs::remove_dir_all(root).unwrap();
@@ -1964,16 +2013,21 @@ mod profitable_seed_tests {
             std::env::temp_dir().join(format!("paper_promotion_precedence_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let params = StrategyParams::default();
+        let short_params = StrategyParams {
+            direction: crate::model::TradeDirection::Short,
+            ..StrategyParams::default()
+        };
         let result = qualified_winner(&params);
+        let short_result = qualified_winner(&short_params);
         save_unified_strategy_pair(
             &root,
             tr_data::BYBIT_SYMBOL,
             30,
             &params,
-            &params,
+            &short_params,
             &result,
             &result,
-            &result,
+            &short_result,
             0,
             "unified_long_short_winner",
         )

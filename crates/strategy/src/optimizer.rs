@@ -3,7 +3,7 @@ use crate::model::{
     ATR_PERIOD_BOUNDS, ATR_REGIME_PERIOD_BOUNDS, BacktestResult, DEFAULT_TESTING_BALANCE,
     EFFICIENCY_PERIOD_BOUNDS, EMA_PERIOD_BOUNDS, ENTRY_DONCHIAN_LOOKBACK_BOUNDS,
     ENTRY_EMA_FAST_BOUNDS, ENTRY_EMA_SLOW_BOUNDS, MIN_REL_VOLUME_BOUNDS, PromotionGate,
-    StrategyParams, TradeDirection, VOLATILITY_BAND_PERIOD_BOUNDS, VOLUME_MULTIPLIER_BOUNDS,
+    StrategyParams, VOLATILITY_BAND_PERIOD_BOUNDS, VOLUME_MULTIPLIER_BOUNDS,
     VWAP_WINDOW_BOUNDS,
 };
 use std::collections::HashSet;
@@ -651,11 +651,7 @@ pub fn generate_technical_informed_candidates(
 ) -> Vec<StrategyParams> {
     let mut out = Vec::with_capacity(count);
     let mut seen = HashSet::with_capacity(count);
-    for seed in local_seeds
-        .iter()
-        .filter(|seed| seed.direction == TradeDirection::Long)
-        .take(count)
-    {
+    for seed in local_seeds.iter().take(count) {
         let key = serde_json::to_string(seed).unwrap_or_default();
         if seen.insert(key) {
             out.push(seed.clone());
@@ -880,7 +876,7 @@ pub fn generate_ranked_proposals_with_history(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Trade;
+    use crate::model::{Trade, TradeDirection};
 
     fn result(direction: TradeDirection, return_pct: f64) -> BacktestResult {
         BacktestResult {

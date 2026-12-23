@@ -1398,8 +1398,8 @@ fn run_alternative_grid_replay_range(
     let closes: Vec<f64> = candles.iter().map(|bar| bar.close).collect();
     let ctx = SideContext::new(candles, &closes, params, allocation);
     let (long_ctx, short_ctx) = match default_direction {
-        TradeDirection::Long => (Some(&ctx), None),
         TradeDirection::Short => (None, Some(&ctx)),
+        _ => (Some(&ctx), None),
     };
     run_replay_core(
         symbol,
@@ -1497,8 +1497,8 @@ fn run_replay_core(
                     funding_events[funding_index].rate,
                 );
                 let cashflow = match open.direction {
-                    TradeDirection::Long => raw_cashflow,
                     TradeDirection::Short => -raw_cashflow,
+                    _ => raw_cashflow,
                 };
                 cash += cashflow;
                 funding_pnl += cashflow;
@@ -1511,8 +1511,8 @@ fn run_replay_core(
                 .or_else(|| position.as_ref().map(|open| open.direction))
                 .unwrap_or(default_direction);
             let ctx = match side_dir {
-                TradeDirection::Long => long_ctx.expect("long context must exist"),
                 TradeDirection::Short => short_ctx.expect("short context must exist"),
+                _ => long_ctx.expect("long context must exist"),
             };
             execute_pending(
                 action,
@@ -1533,8 +1533,8 @@ fn run_replay_core(
         }
         if let Some(open) = position.as_mut() {
             let ctx = match open.direction {
-                TradeDirection::Long => long_ctx.expect("long context must exist"),
                 TradeDirection::Short => short_ctx.expect("short context must exist"),
+                _ => long_ctx.expect("long context must exist"),
             };
             let params = &ctx.params;
             let allocation = ctx.allocation;
@@ -1958,8 +1958,8 @@ fn run_replay_core(
     if finalize_open_position && let Some(mut open) = position.take() {
         let last = candles[score_end - 1];
         let price = match open.direction {
-            TradeDirection::Long => last.close * (1.0 - slip),
             TradeDirection::Short => last.close * (1.0 + slip),
+            _ => last.close * (1.0 - slip),
         };
         engine.end_of_data(open.qty, price, last.ts);
         let qty = open.qty;
@@ -2004,8 +2004,8 @@ fn run_replay_core(
         .sum();
     let total_trades = trades.len();
     let primary_params = match default_direction {
-        TradeDirection::Long => long_ctx.or(short_ctx),
         TradeDirection::Short => short_ctx.or(long_ctx),
+        _ => long_ctx.or(short_ctx),
     }
     .map(|ctx| &ctx.params);
     let strategy_params = StrategyParams {
@@ -2161,17 +2161,17 @@ fn execute_pending(
                         open.tp_levels[start + count - 1]
                     };
                     let exit_price = match (open.direction, stop) {
-                        (TradeDirection::Long, true) => {
-                            long_stop_fill_price(trigger_price, open_price, slip * 10_000.0)
-                        }
-                        (TradeDirection::Long, false) => {
-                            long_trigger_fill_price(trigger_price.max(open_price), slip * 10_000.0)
-                        }
                         (TradeDirection::Short, true) => {
                             short_stop_fill_price(trigger_price, open_price, slip * 10_000.0)
                         }
                         (TradeDirection::Short, false) => {
                             short_trigger_fill_price(trigger_price.min(open_price), slip * 10_000.0)
+                        }
+                        (_, true) => {
+                            long_stop_fill_price(trigger_price, open_price, slip * 10_000.0)
+                        }
+                        (_, false) => {
+                            long_trigger_fill_price(trigger_price.max(open_price), slip * 10_000.0)
                         }
                     };
                     engine.fill_grid_partial(qty, exit_price, ts);
@@ -2200,20 +2200,20 @@ fn execute_pending(
         PendingAction::Full { reason } => {
             if let Some(mut open) = position.take() {
                 let exit_price = match open.direction {
-                    TradeDirection::Long => {
-                        if reason == "STOP_LOSS" {
-                            let trigger = open.sl_levels[open.next_sl.saturating_sub(1)];
-                            long_stop_fill_price(trigger, open_price, slip * 10_000.0)
-                        } else {
-                            long_trigger_fill_price(open_price, slip * 10_000.0)
-                        }
-                    }
                     TradeDirection::Short => {
                         if reason == "STOP_LOSS" {
                             let trigger = open.sl_levels[open.next_sl.saturating_sub(1)];
                             short_stop_fill_price(trigger, open_price, slip * 10_000.0)
                         } else {
                             short_trigger_fill_price(open_price, slip * 10_000.0)
+                        }
+                    }
+                    _ => {
+                        if reason == "STOP_LOSS" {
+                            let trigger = open.sl_levels[open.next_sl.saturating_sub(1)];
+                            long_stop_fill_price(trigger, open_price, slip * 10_000.0)
+                        } else {
+                            long_trigger_fill_price(open_price, slip * 10_000.0)
                         }
                     }
                 };
@@ -2922,11 +2922,11 @@ pub fn evaluate_direct_math_signal(
     if let Some((dir, entry_price)) = open_position {
         let cur_close = candles[i].close;
         let safety_exit = match dir {
-            TradeDirection::Long => {
-                safety_fast[i] < safety_slow[i] && safety_fast[i - 1] >= safety_slow[i - 1]
-            }
             TradeDirection::Short => {
                 safety_fast[i] > safety_slow[i] && safety_fast[i - 1] <= safety_slow[i - 1]
+            }
+            _ => {
+                safety_fast[i] < safety_slow[i] && safety_fast[i - 1] >= safety_slow[i - 1]
             }
         };
         let spacing_pct = match params.construction {
@@ -2935,8 +2935,8 @@ pub fn evaluate_direct_math_signal(
         };
         let stop_hit = if entry_price > 0.0 {
             match dir {
-                TradeDirection::Long => cur_close <= entry_price * (1.0 - spacing_pct * 2.0),
                 TradeDirection::Short => cur_close >= entry_price * (1.0 + spacing_pct * 2.0),
+                _ => cur_close <= entry_price * (1.0 - spacing_pct * 2.0),
             }
         } else {
             false
@@ -2945,20 +2945,28 @@ pub fn evaluate_direct_math_signal(
     }
 
     // Evaluate entry stack directly via closed-form causal math on bar `i`.
-    let fired = params.entries.iter().copied().any(|entry| {
-        entry_signal_for_direction(
-            params.direction,
-            entry,
-            i,
-            candles,
-            Some(&safety_fast),
-            Some(&safety_slow),
-            Some(&atr_vals),
-        )
-    });
     match params.direction {
-        TradeDirection::Long => (fired, false, false),
-        TradeDirection::Short => (false, fired, false),
+        TradeDirection::Long => {
+            let fired = params.entries.iter().copied().any(|entry| {
+                entry_signal(entry, i, candles, Some(&safety_fast), Some(&safety_slow), Some(&atr_vals))
+            });
+            (fired, false, false)
+        }
+        TradeDirection::Short => {
+            let fired = params.entries.iter().copied().any(|entry| {
+                entry_signal_short(entry, i, candles, Some(&safety_fast), Some(&safety_slow), Some(&atr_vals))
+            });
+            (false, fired, false)
+        }
+        _ => {
+            let long_fired = params.entries.iter().copied().any(|entry| {
+                entry_signal(entry, i, candles, Some(&safety_fast), Some(&safety_slow), Some(&atr_vals))
+            });
+            let short_fired = params.entries.iter().copied().any(|entry| {
+                entry_signal_short(entry, i, candles, Some(&safety_fast), Some(&safety_slow), Some(&atr_vals))
+            });
+            (long_fired, short_fired, false)
+        }
     }
 }
 
@@ -2972,8 +2980,8 @@ fn entry_signal_for_direction(
     volatility_atrs: Option<&[f64]>,
 ) -> bool {
     match direction {
-        TradeDirection::Long => entry_signal(entry, i, candles, fast, slow, volatility_atrs),
         TradeDirection::Short => entry_signal_short(entry, i, candles, fast, slow, volatility_atrs),
+        _ => entry_signal(entry, i, candles, fast, slow, volatility_atrs),
     }
 }
 
@@ -3709,8 +3717,8 @@ fn ema_series(values: &[f64], period: usize) -> Vec<f64> {
 fn equity(cash: f64, position: Option<&OpenPosition>, close: f64, leverage: f64) -> f64 {
     position.map_or(cash, |open| {
         let unrealized = match open.direction {
-            TradeDirection::Long => open.qty * (close - open.entry_price),
             TradeDirection::Short => open.qty * (open.entry_price - close),
+            _ => open.qty * (close - open.entry_price),
         };
         cash + open.qty * open.entry_price / leverage + unrealized
     })
@@ -5251,7 +5259,7 @@ mod short_trading_tests {
         let mut json = serde_json::to_value(AlternativeGridParams::default()).unwrap();
         json.as_object_mut().unwrap().remove("direction");
         let parsed: AlternativeGridParams = serde_json::from_value(json).unwrap();
-        assert_eq!(parsed.direction, TradeDirection::Long);
+        assert_eq!(parsed.direction, TradeDirection::default());
     }
 
     #[test]
