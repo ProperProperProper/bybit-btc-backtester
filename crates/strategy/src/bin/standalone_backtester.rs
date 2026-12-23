@@ -1,0 +1,725 @@
+//! Standalone offline backtester portal. It never starts or controls paper_bot.
+use anyhow::{Context, Result, anyhow};
+use serde::Serialize;
+use std::{
+    env,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tr_data::BarCache;
+use tr_strategy::randomized_research::RandomizedResearchBounds;
+use tr_strategy::staged_research::{
+    ResearchStageKind, StagedResearchConfig, StagedResearchReport,
+    run_staged_research_with_seed_winner_progress_in_dir,
+};
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum RunState {
+    Idle,
+    Running {
+        stage: String,
+        completed: usize,
+        total: usize,
+    },
+    Complete {
+        run_id: String,
+    },
+    Failed {
+        error: String,
+    },
+}
+#[derive(Clone)]
+struct AppState {
+    state: RunState,
+    report: Option<StagedResearchReport>,
+    candles: Vec<tr_core::Bar>,
+    jepa_analysis: Option<tr_strategy::JepaAnalysisReport>,
+    strategy_bag_count: usize,
+    next_run_at: Option<Instant>,
+}
+
+fn strategy_bag_path(db: &std::path::Path) -> PathBuf {
+    db.parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("learned_strategies.json")
+}
+
+#[derive(Serialize)]
+struct ChartCandle {
+    ts: i64,
+    o: f64,
+    h: f64,
+    l: f64,
+    c: f64,
+    v: f64,
+    ema_fast: f64,
+    ema_slow: f64,
+}
+
+#[derive(Serialize)]
+struct ChartPayload {
+    fast_period: usize,
+    slow_period: usize,
+    total_candles: usize,
+    winning_candidate_id: Option<String>,
+    candles: Vec<ChartCandle>,
+}
+
+fn compute_ema(closes: &[f64], period: usize) -> Vec<f64> {
+    if closes.is_empty() {
+        return Vec::new();
+    }
+    let p = period.max(1);
+    let alpha = 2.0 / (p as f64 + 1.0);
+    let mut out = Vec::with_capacity(closes.len());
+    let mut ema = closes[0];
+    out.push(ema);
+    for &c in &closes[1..] {
+        ema = alpha * c + (1.0 - alpha) * ema;
+        out.push(ema);
+    }
+    out
+}
+
+fn winning_ema_periods(report: &StagedResearchReport) -> (usize, usize) {
+    if let Some(cls) = report.combined_long_short.as_ref() {
+        return (
+            cls.long_params.safety_ema_fast,
+            cls.long_params.safety_ema_slow,
+        );
+    }
+    if let Some(c) = tr_strategy::select_winning_candidate(report) {
+        return (c.params.safety_ema_fast, c.params.safety_ema_slow);
+    }
+    (12, 26)
+}
+
+fn reply<T: Serialize>(mut stream: TcpStream, status: &str, value: &T) -> Result<()> {
+    let body = serde_json::to_string(value)?;
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    Ok(())
+}
+fn html(mut stream: TcpStream, status: &str, body: &str) -> Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    Ok(())
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedBacktestState {
+    report: StagedResearchReport,
+    jepa_analysis: Option<tr_strategy::JepaAnalysisReport>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BacktestHistoryEntry {
+    ts: i64,
+    run_id: String,
+    winning_candidate_id: String,
+    total_return_pct: f64,
+    max_drawdown: f64,
+    win_rate: f64,
+    trades: usize,
+}
+
+fn persisted_report_path() -> PathBuf {
+    PathBuf::from("config").join("latest_backtest_report.json")
+}
+
+fn history_log_path() -> PathBuf {
+    PathBuf::from("config").join("backtest_history.jsonl")
+}
+
+fn append_history_entry(report: &StagedResearchReport) {
+    let entry = if let Some(cls) = report.combined_long_short.as_ref() {
+        BacktestHistoryEntry {
+            ts: chrono::Utc::now().timestamp(),
+            run_id: report.run_id.clone(),
+            winning_candidate_id: format!(
+                "combined:{}+{}",
+                cls.best_long_candidate_id, cls.best_short_candidate_id
+            ),
+            total_return_pct: cls.result.total_return_pct,
+            max_drawdown: cls.result.max_drawdown,
+            win_rate: cls.result.win_rate,
+            trades: cls.result.trades.len(),
+        }
+    } else if let Some(winner) = tr_strategy::select_winning_candidate(report) {
+        BacktestHistoryEntry {
+            ts: chrono::Utc::now().timestamp(),
+            run_id: report.run_id.clone(),
+            winning_candidate_id: winner.candidate_id.clone(),
+            total_return_pct: winner.result.total_return_pct,
+            max_drawdown: winner.result.max_drawdown,
+            win_rate: winner.result.win_rate,
+            trades: winner.result.trades.len(),
+        }
+    } else {
+        return;
+    };
+    let path = history_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(line) = serde_json::to_string(&entry)
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn load_history_entries(limit: usize) -> Vec<BacktestHistoryEntry> {
+    let Ok(raw) = std::fs::read_to_string(history_log_path()) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<BacktestHistoryEntry> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<BacktestHistoryEntry>(l).ok())
+        .collect();
+    if entries.len() > limit {
+        entries.drain(0..entries.len() - limit);
+    }
+    entries.reverse();
+    entries
+}
+
+fn save_persisted_state(
+    report: &StagedResearchReport,
+    jepa_analysis: &Option<tr_strategy::JepaAnalysisReport>,
+) {
+    let path = persisted_report_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = PersistedBacktestState {
+        report: report.clone(),
+        jepa_analysis: jepa_analysis.clone(),
+    };
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn load_persisted_state() -> Option<PersistedBacktestState> {
+    let raw = std::fs::read_to_string(persisted_report_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn load_snapshot(path: &Path) -> Result<Vec<tr_core::Bar>> {
+    let required = tr_strategy::ema_grid_optimizer::RESEARCH_WINDOW_35M_CANDLE_COUNT;
+    let mut cache = BarCache::open(path).context("open market cache")?;
+    let now = chrono::Utc::now().timestamp();
+    let cached_snapshot = cache.load_frozen_24h_snapshot()?;
+    if let Some(ref snapshot) = cached_snapshot
+        && snapshot.bars.len() == required
+        && snapshot.bars.windows(2).all(|p| p[1].ts - p[0].ts == 1800)
+        && snapshot
+            .bars
+            .last()
+            .map(|b| now - b.ts < 1800)
+            .unwrap_or(false)
+    {
+        return Ok(snapshot.bars.clone());
+    }
+
+    let rt = tokio::runtime::Runtime::new().context("create tokio runtime")?;
+    let fetched = rt
+        .block_on(tr_data::bybit::BybitClient::new().fetch_recent_5m_candles(required))
+        .context("fetch recent 5m BTCUSDT candles from Bybit")
+        .and_then(|bars_5m| {
+            let candles_30m = tr_data::markets::Markets::production_candles(&bars_5m, now)
+                .context("aggregate 5m candles to 30m")?;
+            if candles_30m.len() < required {
+                return Err(anyhow!(
+                    "fetched only {} 30m candles, need {required}",
+                    candles_30m.len()
+                ));
+            }
+            let trailing = &candles_30m[candles_30m.len() - required..];
+            let snapshot = cache
+                .freeze_24h_snapshot(trailing, now)
+                .context("freeze 30m candles into cache")?;
+            Ok(snapshot.bars)
+        });
+    match fetched {
+        Ok(bars) => Ok(bars),
+        Err(err) => {
+            if let Some(snapshot) = cached_snapshot
+                && snapshot.bars.len() == required
+                && snapshot.bars.windows(2).all(|p| p[1].ts - p[0].ts == 1800)
+            {
+                eprintln!(
+                    "warning: live Bybit refresh failed ({err}); falling back to cached snapshot"
+                );
+                return Ok(snapshot.bars);
+            }
+            Err(err)
+        }
+    }
+}
+fn start(state: Arc<Mutex<AppState>>, db: PathBuf) {
+    let go = {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(s.state, RunState::Running { .. }) {
+            false
+        } else {
+            s.state = RunState::Running {
+                stage: "loading_snapshot".into(),
+                completed: 0,
+                total: 3,
+            };
+            true
+        }
+    };
+    if !go {
+        return;
+    }
+    state.lock().unwrap_or_else(|e| e.into_inner()).next_run_at = None;
+    thread::spawn(move || {
+        let result = (|| -> Result<(Vec<tr_core::Bar>, StagedResearchReport)> {
+            let candles = load_snapshot(&db)?;
+            let progress_state = state.clone();
+            let progress = move |stage: ResearchStageKind, done: usize, total: usize| {
+                let mut s = progress_state.lock().unwrap_or_else(|e| e.into_inner());
+                if let RunState::Running {
+                    stage: current,
+                    completed,
+                    total: all,
+                } = &mut s.state
+                {
+                    *current = stage.label().into();
+                    *completed = done;
+                    *all = (*all).max(total);
+                }
+            };
+            let bag = tr_strategy::load_strategy_bag(&strategy_bag_path(&db));
+            let seed_winner = bag
+                .entries
+                .iter()
+                .max_by(|a, b| a.total_return_pct.total_cmp(&b.total_return_pct))
+                .map(|e| &e.params);
+            let report = run_staged_research_with_seed_winner_progress_in_dir(
+                "BTCUSDT",
+                &candles,
+                StagedResearchConfig::default(),
+                RandomizedResearchBounds::default(),
+                seed_winner,
+                Some(&progress),
+                std::path::Path::new("config"),
+            )
+            .map_err(|e| anyhow!(e))?;
+            Ok((candles, report))
+        })();
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok((candles, report)) => {
+                let id = report.run_id.clone();
+                let mut jepa_analysis = None;
+                let mut bag_count = s.strategy_bag_count;
+                if let Some(winner) = tr_strategy::select_winning_candidate(&report) {
+                    let analysis = tr_strategy::analyze_winner_with_jepa(&id, winner, &candles);
+                    let bag_path = strategy_bag_path(&db);
+                    if let Ok(bag) = tr_strategy::update_strategy_bag(&bag_path, &analysis, winner)
+                    {
+                        bag_count = bag.entries.len();
+                    }
+                    jepa_analysis = Some(analysis);
+                }
+                let rust_jepa_outputs = tr_strategy::RustJepaModel::fit_and_evaluate(
+                    &candles,
+                    tr_strategy::RustJepaConfig::default(),
+                );
+                if let Some(latest) = rust_jepa_outputs.last() {
+                    eprintln!(
+                        "[rust-jepa] run_id={id} regime={} uncertainty={:.4} prediction_error={:.4}",
+                        latest.regime, latest.uncertainty, latest.prediction_error
+                    );
+                }
+                if let Some(cls) = report.combined_long_short.as_ref() {
+                    let trade_returns: Vec<f64> = cls
+                        .result
+                        .trades
+                        .iter()
+                        .map(|t| t.return_pct / 100.0)
+                        .collect();
+                    let (lw_cvar_score, cvar_loss) =
+                        tr_strategy::compute_log_wealth_cvar_score(&trade_returns, 0.95, 1.0);
+                    eprintln!(
+                        "[combined-ls] run_id={id} trades={} log_wealth_cvar_score={:.6} cvar_loss={:.6}",
+                        trade_returns.len(),
+                        lw_cvar_score,
+                        cvar_loss
+                    );
+                }
+                save_persisted_state(&report, &jepa_analysis);
+                append_history_entry(&report);
+                s.candles = candles;
+                s.report = Some(report);
+                s.jepa_analysis = jepa_analysis;
+                s.strategy_bag_count = bag_count;
+                s.state = RunState::Complete { run_id: id };
+                s.next_run_at = Some(Instant::now() + Duration::from_secs(15 * 60));
+            }
+            Err(e) => {
+                s.state = RunState::Failed {
+                    error: e.to_string(),
+                }
+            }
+        }
+    });
+}
+fn scheduler(state: Arc<Mutex<AppState>>, db: PathBuf) {
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            let due = {
+                let s = state.lock().unwrap_or_else(|e| e.into_inner());
+                matches!(s.state, RunState::Complete { .. })
+                    && s.next_run_at.is_some_and(|at| Instant::now() >= at)
+            };
+            if due {
+                start(state.clone(), db.clone());
+            }
+        }
+    });
+}
+fn hourly_scheduler(state: Arc<Mutex<AppState>>, db: PathBuf) {
+    thread::spawn(move || {
+        loop {
+            let now_epoch_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let secs_until_next_hour = 3600 - (now_epoch_secs % 3600);
+            thread::sleep(Duration::from_secs(secs_until_next_hour));
+            let recently_completed = {
+                let s = state.lock().unwrap_or_else(|e| e.into_inner());
+                s.next_run_at.is_some_and(|at| {
+                    at.saturating_duration_since(Instant::now()) > Duration::from_secs(10 * 60)
+                })
+            };
+            if !recently_completed {
+                start(state.clone(), db.clone());
+            }
+        }
+    });
+}
+fn handle(mut stream: TcpStream, state: Arc<Mutex<AppState>>, db: PathBuf) -> Result<()> {
+    let mut buf = [0u8; 4096];
+    let n = stream.read(&mut buf)?;
+    let first = String::from_utf8_lossy(&buf[..n])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    let parts: Vec<_> = first.split_whitespace().collect();
+    match (parts.first().copied(), parts.get(1).copied()) {
+        (Some("GET"), Some("/")) => html(
+            stream,
+            "200 OK",
+            include_str!("standalone_backtester_dashboard.html"),
+        ),
+        (Some("GET"), Some("/health")) => reply(stream, "200 OK", &serde_json::json!({"ok":true})),
+        (Some("POST"), Some("/start")) => {
+            start(state, db);
+            reply(
+                stream,
+                "202 Accepted",
+                &serde_json::json!({"accepted":true}),
+            )
+        }
+        (Some("GET"), Some("/status")) => {
+            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+            reply(stream, "200 OK", &s.state)
+        }
+        (Some("GET"), Some("/results")) => {
+            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+            match &s.report {
+                Some(r) => reply(stream, "200 OK", r),
+                None => reply(
+                    stream,
+                    "404 Not Found",
+                    &serde_json::json!({"error":"results not available"}),
+                ),
+            }
+        }
+        (Some("GET"), Some("/signal")) => {
+            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+            let combined_opt = s
+                .report
+                .as_ref()
+                .and_then(|r| r.combined_long_short.as_ref());
+
+            // Hard rule: always serve combined long+short strategies; never fall back to single-direction.
+            if let (Some(comb), Some(last_bar)) = (combined_opt, s.candles.last().cloned())
+                && s.candles.len() >= 2
+            {
+                let comb_params = tr_strategy::alternative_grid::CombinedLongShortParams {
+                    long: comb.long_params.clone(),
+                    short: comb.short_params.clone(),
+                    long_allocation: comb.long_allocation,
+                    short_allocation: comb.short_allocation,
+                };
+                match tr_strategy::alternative_grid::run_combined_long_short_event_stream_range_incremental(
+                    "BTCUSDT",
+                    tr_data::PRODUCTION_STRATEGY_INTERVAL_MINUTES,
+                    &s.candles,
+                    comb_params,
+                    100.0,
+                    0.0,
+                    0.00055,
+                    1,
+                    s.candles.len(),
+                ) {
+                    Ok(r) => {
+                        let ev = r.events.iter().rev().find(|e| e.timestamp == last_bar.ts);
+                        let is_entry = ev.is_some_and(|e| {
+                            matches!(
+                                e.kind,
+                                tr_strategy::alternative_grid::AlternativeGridEventKind::Entry
+                            )
+                        });
+                        let is_exit = ev.is_some_and(|e| {
+                            matches!(
+                                e.kind,
+                                tr_strategy::alternative_grid::AlternativeGridEventKind::PartialExit
+                                    | tr_strategy::alternative_grid::AlternativeGridEventKind::FullExit
+                            )
+                        });
+                        let active_dir = r
+                            .open_position
+                            .as_ref()
+                            .map(|p| p.direction)
+                            .or_else(|| {
+                                r.result
+                                    .trades
+                                    .last()
+                                    .and_then(|t| t.strategy_snapshot.as_ref())
+                                    .map(|snap| snap.params.direction)
+                            })
+                            .unwrap_or(tr_strategy::TradeDirection::Long);
+                        let long_signal =
+                            is_entry && active_dir == tr_strategy::TradeDirection::Long;
+                        let short_signal =
+                            is_entry && active_dir == tr_strategy::TradeDirection::Short;
+                        let direction_str = match active_dir {
+                            tr_strategy::TradeDirection::Long => "long",
+                            tr_strategy::TradeDirection::Short => "short",
+                        };
+                        reply(
+                            stream,
+                            "200 OK",
+                            &serde_json::json!({
+                                "bar_time": last_bar.ts,
+                                "open": last_bar.open,
+                                "high": last_bar.high,
+                                "low": last_bar.low,
+                                "close": last_bar.close,
+                                "direction": direction_str,
+                                "buy_signal": is_entry,
+                                "long_signal": long_signal,
+                                "short_signal": short_signal,
+                                "combined_active": true,
+                                "close_signal": is_exit,
+                                "entry_strategy": "BACKTESTER_COMBINED_LS",
+                                "exit_mode": "BACKTESTER_COMBINED_LS"
+                            }),
+                        )
+                    }
+                    Err(e) => reply(
+                        stream,
+                        "500 Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    ),
+                }
+            } else {
+                // Hard rule: never fall back to a single-direction strategy when combined_long_short is unavailable.
+                reply(
+                    stream,
+                    "200 OK",
+                    &serde_json::json!({
+                        "buy_signal": false,
+                        "long_signal": false,
+                        "short_signal": false,
+                        "close_signal": false,
+                        "combined_active": false,
+                        "entry_strategy": "WAITING_FOR_COMBINED_LS"
+                    }),
+                )
+            }
+        }
+        (Some("GET"), Some("/history")) => {
+            let entries = load_history_entries(50);
+            reply(stream, "200 OK", &entries)
+        }
+        (Some("GET"), Some("/analysis")) => {
+            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+            let bag_path = strategy_bag_path(&db);
+            let bag = tr_strategy::load_strategy_bag(&bag_path);
+            reply(
+                stream,
+                "200 OK",
+                &serde_json::json!({
+                    "jepa_analysis": s.jepa_analysis,
+                    "strategy_bag_count": bag.entries.len().max(s.strategy_bag_count),
+                    "strategy_bag": bag.entries,
+                }),
+            )
+        }
+        (Some("GET"), Some("/chart")) => {
+            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+            match (&s.report, s.candles.is_empty()) {
+                (Some(report), false) => {
+                    let (fast_period, slow_period) = winning_ema_periods(report);
+                    let winning_candidate_id = report
+                        .combined_long_short
+                        .as_ref()
+                        .map(|cls| {
+                            format!(
+                                "combined:{}+{}",
+                                cls.best_long_candidate_id, cls.best_short_candidate_id
+                            )
+                        })
+                        .or_else(|| {
+                            tr_strategy::select_winning_candidate(report)
+                                .map(|c| c.candidate_id.clone())
+                        });
+                    let closes: Vec<f64> = s.candles.iter().map(|b| b.close).collect();
+                    let ema_fast = compute_ema(&closes, fast_period);
+                    let ema_slow = compute_ema(&closes, slow_period);
+                    let start_idx = s.candles.len().saturating_sub(500);
+                    let candles = (start_idx..s.candles.len())
+                        .map(|i| {
+                            let b = &s.candles[i];
+                            ChartCandle {
+                                ts: b.ts,
+                                o: b.open,
+                                h: b.high,
+                                l: b.low,
+                                c: b.close,
+                                v: b.volume,
+                                ema_fast: ema_fast[i],
+                                ema_slow: ema_slow[i],
+                            }
+                        })
+                        .collect();
+                    reply(
+                        stream,
+                        "200 OK",
+                        &ChartPayload {
+                            fast_period,
+                            slow_period,
+                            total_candles: s.candles.len(),
+                            winning_candidate_id,
+                            candles,
+                        },
+                    )
+                }
+                _ => reply(
+                    stream,
+                    "404 Not Found",
+                    &serde_json::json!({"error":"chart not available"}),
+                ),
+            }
+        }
+        _ => reply(
+            stream,
+            "404 Not Found",
+            &serde_json::json!({"error":"not found"}),
+        ),
+    }
+}
+fn main() -> Result<()> {
+    let db = tr_data::runtime_dir().join("bars.sqlite3");
+    let addr = env::var("BACKTESTER_ADDR").unwrap_or_else(|_| "0.0.0.0:8788".into());
+    let listener = TcpListener::bind(&addr).with_context(|| format!("bind {addr}"))?;
+    let bag_count = tr_strategy::load_strategy_bag(&strategy_bag_path(&db))
+        .entries
+        .len();
+    let restored = load_persisted_state();
+    let initial_candles = load_snapshot(&db).unwrap_or_default();
+    let (initial_state, initial_report, initial_jepa) = match restored {
+        Some(p) => (
+            RunState::Complete {
+                run_id: p.report.run_id.clone(),
+            },
+            Some(p.report),
+            p.jepa_analysis,
+        ),
+        None => (RunState::Idle, None, None),
+    };
+    let state = Arc::new(Mutex::new(AppState {
+        state: initial_state,
+        report: initial_report,
+        candles: initial_candles,
+        jepa_analysis: initial_jepa,
+        strategy_bag_count: bag_count,
+        next_run_at: None,
+    }));
+    scheduler(state.clone(), db.clone());
+    hourly_scheduler(state.clone(), db.clone());
+    start(state.clone(), db.clone());
+    let active_requests = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming().flatten() {
+        if active_requests.fetch_add(1, Ordering::AcqRel) >= 32 {
+            active_requests.fetch_sub(1, Ordering::AcqRel);
+            let _ = reply(
+                stream,
+                "503 Service Unavailable",
+                &serde_json::json!({"error":"too many concurrent requests"}),
+            );
+            continue;
+        }
+        let state = state.clone();
+        let db = db.clone();
+        let active_requests = active_requests.clone();
+        thread::spawn(move || {
+            struct Guard(Arc<AtomicUsize>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _guard = Guard(active_requests);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let _ = handle(stream, state, db);
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn initial_state_is_idle_and_empty() {
+        let s = AppState {
+            state: RunState::Idle,
+            report: None,
+            candles: Vec::new(),
+            jepa_analysis: None,
+            strategy_bag_count: 0,
+            next_run_at: None,
+        };
+        assert!(matches!(s.state, RunState::Idle));
+        assert!(s.report.is_none());
+    }
+}
