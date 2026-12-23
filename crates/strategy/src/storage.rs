@@ -1091,9 +1091,11 @@ pub fn load_promoted_params_for_direction(
     interval: usize,
     direction: crate::model::TradeDirection,
 ) -> Option<StrategyParams> {
-    let (long, _short) = load_unified_promoted_params(root, symbol, interval)?;
-    let _ = direction;
-    Some(long)
+    let (long, short) = load_unified_promoted_params(root, symbol, interval)?;
+    match direction {
+        crate::model::TradeDirection::Long => Some(long),
+        crate::model::TradeDirection::Short => Some(short),
+    }
 }
 
 /// Immutable promotion evidence. The digest binds the exact replay, research

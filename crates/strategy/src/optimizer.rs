@@ -479,13 +479,15 @@ pub fn profit_improvement_pct(candidate: &BacktestResult, baseline: &BacktestRes
     candidate.total_return_pct - baseline.total_return_pct
 }
 
-/// Selects the long-only result that is allowed to qualify active promotion.
+/// Requires long, short, and combined results to all qualify for active promotion.
 pub fn is_active_promotion_eligible(
-    _long_result: &BacktestResult,
-    _short_result: &BacktestResult,
-    _combined_result: &BacktestResult,
+    long_result: &BacktestResult,
+    short_result: &BacktestResult,
+    combined_result: &BacktestResult,
 ) -> bool {
-    is_promotion_eligible(_long_result)
+    is_promotion_eligible(long_result)
+        && is_promotion_eligible(short_result)
+        && is_promotion_eligible(combined_result)
 }
 
 /// Result of evaluating an instrument against Alpha Strategy quantitative requirements.
@@ -921,11 +923,20 @@ mod tests {
     }
 
     #[test]
-    fn long_only_active_promotion_ignores_short_and_combined_results() {
+    fn active_promotion_requires_long_short_and_combined_eligibility() {
         let long = result(TradeDirection::Long, 1.0);
         let short = result(TradeDirection::Short, 100.0);
-        let combined = result(TradeDirection::Long, -100.0);
+        let combined = result(TradeDirection::Long, 10.0);
         assert!(is_active_promotion_eligible(&long, &short, &combined));
+
+        let bad_short = result(TradeDirection::Short, -100.0);
+        assert!(!is_active_promotion_eligible(&long, &bad_short, &combined));
+
+        let bad_combined = result(TradeDirection::Long, -100.0);
+        assert!(!is_active_promotion_eligible(&long, &short, &bad_combined));
+
+        let bad_long = result(TradeDirection::Long, -100.0);
+        assert!(!is_active_promotion_eligible(&bad_long, &short, &combined));
     }
 
     #[test]

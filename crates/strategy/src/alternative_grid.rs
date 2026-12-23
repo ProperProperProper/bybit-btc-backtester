@@ -1263,11 +1263,13 @@ fn run_combined_long_short_replay_inner(
     let mut short_params = params.short.validate()?;
     short_params.direction = TradeDirection::Short;
     if !params.long_allocation.is_finite()
-        || !(0.0..=1.0).contains(&params.long_allocation)
+        || params.long_allocation <= 0.0
+        || params.long_allocation > 1.0
         || !params.short_allocation.is_finite()
-        || !(0.0..=1.0).contains(&params.short_allocation)
+        || params.short_allocation <= 0.0
+        || params.short_allocation > 1.0
     {
-        return Err("long_allocation and short_allocation must be finite and in [0,1]".into());
+        return Err("long_allocation and short_allocation must be finite and in (0,1]".into());
     }
     let min_hist = long_params.minimum_history().max(short_params.minimum_history());
     validate_replay_inputs(

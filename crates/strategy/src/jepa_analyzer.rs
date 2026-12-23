@@ -201,27 +201,12 @@ pub fn tag_candles_jepa(candles: &[Bar]) -> Vec<JepaBarTag> {
     tags
 }
 
-/// Finds the winning candidate in a `StagedResearchReport`.
-pub fn select_winning_candidate(report: &StagedResearchReport) -> Option<&StagedCandidateReport> {
-    if let Some(c) = report
-        .parameter_refinements
-        .iter()
-        .find(|c| c.selected_as_finalist)
-        .or_else(|| report.parameter_refinements.first())
-    {
-        return Some(c);
-    }
-    for stage in report.stages.iter().rev() {
-        if let Some(c) = stage
-            .candidates
-            .iter()
-            .find(|c| c.selected_as_finalist)
-            .or_else(|| stage.candidates.first())
-        {
-            return Some(c);
-        }
-    }
-    None
+/// Finds the winning combined Long + Short candidate in a `StagedResearchReport`.
+/// Never falls back to a single-direction finalist.
+pub fn select_winning_candidate(
+    report: &StagedResearchReport,
+) -> Option<&crate::staged_research::CombinedLongShortReport> {
+    report.combined_long_short.as_ref()
 }
 
 /// Analyzes the winning candidate's trades against JEPA-tagged 35m candles.
