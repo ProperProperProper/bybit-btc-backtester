@@ -1202,6 +1202,17 @@ impl SideContext {
         candles: &[Bar],
         opportunity_count: &mut usize,
     ) -> Option<SpacingSnapshot> {
+        // Hard, unbypassable rule: NEVER allow opening/adding a SHORT position during an uptrend.
+        if self.params.direction == TradeDirection::Short
+            && crate::signals::is_uptrend_at_bar(
+                candles[i].close,
+                self.ema_fast.as_deref(),
+                self.ema_slow.as_deref(),
+                i,
+            )
+        {
+            return None;
+        }
         let opportunity = self
             .params
             .entries

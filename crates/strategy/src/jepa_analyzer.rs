@@ -38,6 +38,11 @@ impl JepaRegime {
             Self::HighVolChop,
         ]
     }
+
+    /// Hard rule: NEVER allow SHORT entries during an uptrend (`TrendingUp`).
+    pub const fn allows_short_entry(self) -> bool {
+        !matches!(self, Self::TrendingUp)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +52,13 @@ pub struct JepaBarTag {
     pub prediction_error: f64,
     pub ema_slope: f64,
     pub atr_pct: f64,
+}
+
+impl JepaBarTag {
+    /// Hard rule: NEVER allow SHORT entries during an uptrend (`TrendingUp` or positive EMA slope).
+    pub fn allows_short_entry(&self) -> bool {
+        self.regime.allows_short_entry() && self.ema_slope <= 0.0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -443,7 +455,7 @@ pub fn export_llm_training_jsonl(bag: &[LearnedStrategyEntry], path: &Path) -> R
         fs::create_dir_all(parent).map_err(|e| format!("create jsonl dir: {e}"))?;
     }
 
-    let system_prompt = "You are a quantitative BTC-USDT strategy analyst using JEPA regime tags and anomaly scores to recommend risk and parameter improvements.";
+    let system_prompt = "You are a quantitative BTC-USDT strategy analyst using JEPA regime tags and anomaly scores to recommend risk and parameter improvements. Hard rule: NEVER recommend or permit SHORT entries during a Trending Up / bullish uptrend regime.";
     let mut lines = Vec::with_capacity(bag.len());
 
     for entry in bag {

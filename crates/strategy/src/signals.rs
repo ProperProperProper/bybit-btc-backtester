@@ -157,6 +157,29 @@ fn ema(candles: &[Bar], end: usize, period: usize) -> f64 {
     v
 }
 
+/// Hard rule helper: returns `true` when an uptrend is active (`ema_fast > ema_slow && close > ema_slow`).
+/// SHORT entries are strictly forbidden whenever this returns `true`.
+pub fn is_uptrend(close: f64, ema_fast: f64, ema_slow: f64) -> bool {
+    close.is_finite()
+        && ema_fast.is_finite()
+        && ema_slow.is_finite()
+        && ema_fast > ema_slow
+        && close > ema_slow
+}
+
+/// Hard rule helper: checks `is_uptrend` at bar index `idx` using optional EMA slices.
+pub fn is_uptrend_at_bar(
+    close: f64,
+    ema_fast: Option<&[f64]>,
+    ema_slow: Option<&[f64]>,
+    idx: usize,
+) -> bool {
+    ema_fast
+        .and_then(|fast| fast.get(idx).copied())
+        .zip(ema_slow.and_then(|slow| slow.get(idx).copied()))
+        .is_some_and(|(fast, slow)| is_uptrend(close, fast, slow))
+}
+
 /// The registered entry vocabulary; every branch reads candles only through i.
 pub fn hypothesis_entry(candles: &[Bar], i: usize, p: &StrategyParams) -> bool {
     hypothesis_entry_direction(candles, i, p, TradeDirection::Long)
@@ -164,6 +187,7 @@ pub fn hypothesis_entry(candles: &[Bar], i: usize, p: &StrategyParams) -> bool {
 
 /// Symmetric causal entry hypothesis. The short branch mirrors every long
 /// comparison and uses only bars through the completed signal candle `i`.
+/// Hard rule: NEVER allow SHORT entries during an uptrend.
 pub fn hypothesis_entry_direction(
     candles: &[Bar],
     i: usize,
@@ -178,6 +202,13 @@ pub fn hypothesis_entry_direction(
         || i < p.donchian_lookback.max(p.entry_ema_slow).max(20)
     {
         return false;
+    }
+    if direction == TradeDirection::Short {
+        let fast = ema(candles, i, p.entry_ema_fast);
+        let slow = ema(candles, i, p.entry_ema_slow);
+        if is_uptrend(candles[i].close, fast, slow) {
+            return false;
+        }
     }
     let prior = &candles[i - p.donchian_lookback..i];
     let breakout = match direction {
@@ -758,6 +789,72 @@ mod tests {
         assert!(
             low_signals.iter().filter(|s| s.long_signal).count()
                 >= high_signals.iter().filter(|s| s.long_signal).count()
+        );
+    }
+
+    #[test]
+    fn no_short_in_uptrend_blocks_uptrend_and_allows_downtrend() {
+        assert!(is_uptrend(105.0, 104.0, 100.0));
+        assert!(!is_uptrend(99.0, 104.0, 100.0));
+        assert!(!is_uptrend(105.0, 98.0, 100.0));
+        assert!(!is_uptrend(f64::NAN, 104.0, 100.0));
+
+        // Strong uptrend with a volatile high-volume bar at the end:
+        // VolatilityVolume would normally fire a SHORT signal, but NO-SHORT-IN-UPTREND must block it.
+        let mut uptrend_bars: Vec<Bar> = (0..60)
+            .map(|i| {
+                let base = 100.0 + (i as f64) * 1.5;
+                Bar {
+                    ts: i * 1800,
+                    open: base,
+                    high: base + 1.0,
+                    low: base - 0.5,
+                    close: base + 0.8,
+                    volume: 100.0,
+                }
+            })
+            .collect();
+        let last_up = uptrend_bars.len() - 1;
+        uptrend_bars[last_up].high += 5.0;
+        uptrend_bars[last_up].volume = 500.0;
+
+        let short_params = StrategyParams {
+            direction: TradeDirection::Short,
+            entry_family: crate::hypotheses::EntryFamily::VolatilityVolume,
+            donchian_lookback: 10,
+            entry_ema_fast: 5,
+            entry_ema_slow: 12,
+            volume_multiplier: 1.0,
+            min_rel_volume: 1.0,
+            ..StrategyParams::default()
+        };
+        assert!(
+            !hypothesis_entry_direction(&uptrend_bars, last_up, &short_params, TradeDirection::Short),
+            "SHORT entry must be blocked during an uptrend"
+        );
+
+        // Strong downtrend with a volatile high-volume bar at the end:
+        // SHORT entry must be allowed.
+        let mut downtrend_bars: Vec<Bar> = (0..60)
+            .map(|i| {
+                let base = 200.0 - (i as f64) * 1.5;
+                Bar {
+                    ts: i * 1800,
+                    open: base,
+                    high: base + 0.5,
+                    low: base - 1.0,
+                    close: base - 0.8,
+                    volume: 100.0,
+                }
+            })
+            .collect();
+        let last_down = downtrend_bars.len() - 1;
+        downtrend_bars[last_down].low -= 5.0;
+        downtrend_bars[last_down].volume = 500.0;
+
+        assert!(
+            hypothesis_entry_direction(&downtrend_bars, last_down, &short_params, TradeDirection::Short),
+            "SHORT entry must be allowed during a downtrend"
         );
     }
 }

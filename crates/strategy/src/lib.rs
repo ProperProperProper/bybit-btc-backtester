@@ -114,6 +114,7 @@ pub use model::{
     StrategySignal, SymbolPaperConfig, Trade, TradeDirection, TradingSystemConfig,
     symbol_promoted_stats,
 };
+pub use signals::{is_uptrend, is_uptrend_at_bar};
 pub use optimizer::optimizer_progress;
 pub use optimizer::{
     QualificationResult, STRATEGY_INTERVALS, active_intervals_for_ts, aggregate_bars,

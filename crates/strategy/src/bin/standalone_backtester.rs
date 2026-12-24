@@ -518,10 +518,24 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<AppState>>, db: PathBuf) -> Re
                                     .and_then(|t| t.strategy_snapshot.as_ref())
                                     .map(|snap| snap.params.direction)
                             });
+                        let closes: Vec<f64> = s.candles.iter().map(|b| b.close).collect();
+                        let short_ema_fast =
+                            compute_ema(&closes, comb.short_params.safety_ema_fast);
+                        let short_ema_slow =
+                            compute_ema(&closes, comb.short_params.safety_ema_slow);
+                        let latest_uptrend = short_ema_fast
+                            .last()
+                            .zip(short_ema_slow.last())
+                            .is_some_and(|(&ef, &es)| {
+                                tr_strategy::is_uptrend(last_bar.close, ef, es)
+                            });
                         let long_signal =
                             is_entry && active_dir == Some(tr_strategy::TradeDirection::Long);
-                        let short_signal =
-                            is_entry && active_dir == Some(tr_strategy::TradeDirection::Short);
+                        // Hard rule: double-gate short_signal to false during an uptrend.
+                        let short_signal = is_entry
+                            && active_dir == Some(tr_strategy::TradeDirection::Short)
+                            && !latest_uptrend;
+                        let buy_signal = long_signal || short_signal;
                         let direction_str = match active_dir {
                             Some(tr_strategy::TradeDirection::Long) => "long",
                             Some(tr_strategy::TradeDirection::Short) => "short",
@@ -537,7 +551,7 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<AppState>>, db: PathBuf) -> Re
                                 "low": last_bar.low,
                                 "close": last_bar.close,
                                 "direction": direction_str,
-                                "buy_signal": is_entry,
+                                "buy_signal": buy_signal,
                                 "long_signal": long_signal,
                                 "short_signal": short_signal,
                                 "combined_active": true,
