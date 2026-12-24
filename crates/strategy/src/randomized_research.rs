@@ -58,7 +58,7 @@ pub struct RandomizedResearchBounds {
 }
 
 fn default_allocation_range() -> (f64, f64) {
-    (0.1, 1.0)
+    (1.0, 1.0)
 }
 
 impl Default for RandomizedResearchBounds {

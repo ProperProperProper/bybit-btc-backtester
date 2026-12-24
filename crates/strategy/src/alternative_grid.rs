@@ -482,7 +482,7 @@ pub fn bounded_alternative_grid_candidates() -> Vec<AlternativeGridParams> {
                             for (safety_ema_fast, safety_ema_slow) in safety_emas {
                                 let params = AlternativeGridParams {
                                     direction: TradeDirection::Long,
-                                    allocation: None,
+                                    allocation: Some(0.95),
                                     safety_ema_fast,
                                     safety_ema_slow,
                                     entries: entry_stack.clone(),
@@ -543,7 +543,7 @@ impl Default for AlternativeGridParams {
     fn default() -> Self {
         Self {
             direction: TradeDirection::Long,
-            allocation: None,
+            allocation: Some(0.95),
             safety_ema_fast: 5,
             safety_ema_slow: 12,
             entries: vec![

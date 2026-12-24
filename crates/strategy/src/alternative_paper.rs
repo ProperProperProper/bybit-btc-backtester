@@ -245,6 +245,7 @@ mod tests {
     fn persisted_allocation_reproduces_legacy_sizing_with_a_different_paper_default() {
         let candles = bars();
         let legacy_json = serde_json::to_value(AlternativeGridParams {
+            allocation: None,
             entries: vec![crate::alternative_grid::AlternativeEntry::EmaSlope {
                 ema_period: 4,
                 slope_bars: 4,

@@ -588,13 +588,7 @@ fn optimize_combined_long_short(
     }
 
     let (long_cand, short_cand) = (best_long?, best_short?);
-    const ALLOC_GRID: [(f64, f64); 5] = [
-        (0.95, 0.95),
-        (0.95, 0.50),
-        (0.50, 0.95),
-        (0.65, 0.65),
-        (0.50, 0.50),
-    ];
+    const ALLOC_GRID: [(f64, f64); 1] = [(0.95, 0.95)];
 
     let mut best: Option<(f64, f64, f64, BacktestResult)> = None;
     for (long_alloc, short_alloc) in ALLOC_GRID {
@@ -2414,19 +2408,18 @@ fn regime_variant_priority(regime: MarketRegime, kind: RefinementVariantKind) ->
 
 fn build_regime_ordered_variants(
     p: &AlternativeGridParams,
-    default_allocation: f64,
+    _default_allocation: f64,
     risk_intensity: f64,
     regime: MarketRegime,
 ) -> Vec<(AlternativeGridParams, CandidateFamily)> {
-    let allocation_factor = 0.85 - (0.10 * risk_intensity);
     let spacing_factor = 1.15 + (0.35 * risk_intensity);
     let mut variants = Vec::with_capacity(11);
-    // 1: smaller allocation reduces peak exposure without changing signals.
+    // 1: enforce 95% allocation of available funds without changing signals.
     variants.push(RefinementVariant {
         kind: RefinementVariantKind::Allocation,
         family: CandidateFamily::Custom,
         params: AlternativeGridParams {
-            allocation: Some(p.allocation.unwrap_or(default_allocation) * allocation_factor),
+            allocation: Some(0.95),
             ..p.clone()
         },
     });
