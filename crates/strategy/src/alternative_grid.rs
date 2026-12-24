@@ -1213,6 +1213,17 @@ impl SideContext {
         {
             return None;
         }
+        // Hard, unbypassable rule: NEVER allow opening/adding a LONG position during a downtrend.
+        if self.params.direction == TradeDirection::Long
+            && crate::signals::is_downtrend_at_bar(
+                candles[i].close,
+                self.ema_fast.as_deref(),
+                self.ema_slow.as_deref(),
+                i,
+            )
+        {
+            return None;
+        }
         let opportunity = self
             .params
             .entries

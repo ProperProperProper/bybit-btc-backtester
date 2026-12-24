@@ -519,6 +519,16 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<AppState>>, db: PathBuf) -> Re
                                     .map(|snap| snap.params.direction)
                             });
                         let closes: Vec<f64> = s.candles.iter().map(|b| b.close).collect();
+                        let long_ema_fast =
+                            compute_ema(&closes, comb.long_params.safety_ema_fast);
+                        let long_ema_slow =
+                            compute_ema(&closes, comb.long_params.safety_ema_slow);
+                        let latest_downtrend = long_ema_fast
+                            .last()
+                            .zip(long_ema_slow.last())
+                            .is_some_and(|(&ef, &es)| {
+                                tr_strategy::is_downtrend(last_bar.close, ef, es)
+                            });
                         let short_ema_fast =
                             compute_ema(&closes, comb.short_params.safety_ema_fast);
                         let short_ema_slow =
@@ -529,8 +539,10 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<AppState>>, db: PathBuf) -> Re
                             .is_some_and(|(&ef, &es)| {
                                 tr_strategy::is_uptrend(last_bar.close, ef, es)
                             });
-                        let long_signal =
-                            is_entry && active_dir == Some(tr_strategy::TradeDirection::Long);
+                        // Hard rule: double-gate long_signal to false during a downtrend.
+                        let long_signal = is_entry
+                            && active_dir == Some(tr_strategy::TradeDirection::Long)
+                            && !latest_downtrend;
                         // Hard rule: double-gate short_signal to false during an uptrend.
                         let short_signal = is_entry
                             && active_dir == Some(tr_strategy::TradeDirection::Short)

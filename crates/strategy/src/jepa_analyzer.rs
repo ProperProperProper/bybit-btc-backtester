@@ -43,6 +43,11 @@ impl JepaRegime {
     pub const fn allows_short_entry(self) -> bool {
         !matches!(self, Self::TrendingUp)
     }
+
+    /// Hard rule: NEVER allow LONG entries during a downtrend (`TrendingDown`).
+    pub const fn allows_long_entry(self) -> bool {
+        !matches!(self, Self::TrendingDown)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +63,11 @@ impl JepaBarTag {
     /// Hard rule: NEVER allow SHORT entries during an uptrend (`TrendingUp` or positive EMA slope).
     pub fn allows_short_entry(&self) -> bool {
         self.regime.allows_short_entry() && self.ema_slope <= 0.0
+    }
+
+    /// Hard rule: NEVER allow LONG entries during a downtrend (`TrendingDown` or negative EMA slope).
+    pub fn allows_long_entry(&self) -> bool {
+        self.regime.allows_long_entry() && self.ema_slope >= 0.0
     }
 }
 
@@ -455,7 +465,7 @@ pub fn export_llm_training_jsonl(bag: &[LearnedStrategyEntry], path: &Path) -> R
         fs::create_dir_all(parent).map_err(|e| format!("create jsonl dir: {e}"))?;
     }
 
-    let system_prompt = "You are a quantitative BTC-USDT strategy analyst using JEPA regime tags and anomaly scores to recommend risk and parameter improvements. Hard rule: NEVER recommend or permit SHORT entries during a Trending Up / bullish uptrend regime.";
+    let system_prompt = "You are a quantitative BTC-USDT strategy analyst using JEPA regime tags and anomaly scores to recommend risk and parameter improvements. Hard rules: NEVER recommend or permit SHORT entries during a Trending Up / bullish uptrend regime, and NEVER recommend or permit LONG entries during a Trending Down / bearish downtrend regime.";
     let mut lines = Vec::with_capacity(bag.len());
 
     for entry in bag {
