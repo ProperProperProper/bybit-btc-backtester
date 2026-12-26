@@ -35,6 +35,7 @@ pub struct CandleConvictionAssessment {
     pub score: f64,
     pub adaptive_floor: f64,
     pub is_weak: bool,
+    pub is_climax_exhaustion: bool,
     pub body_ratio: f64,
     pub clv_strength: f64,
     pub range_atr: f64,
@@ -136,6 +137,7 @@ pub fn assess_candle_conviction(
             score: 0.0,
             adaptive_floor: BASE_WEAK_QUANTILE,
             is_weak: true,
+            is_climax_exhaustion: false,
             body_ratio: 0.0,
             clv_strength: 0.0,
             range_atr: 0.0,
@@ -151,6 +153,7 @@ pub fn assess_candle_conviction(
             score: 0.0,
             adaptive_floor: BASE_WEAK_QUANTILE,
             is_weak: true,
+            is_climax_exhaustion: false,
             body_ratio: 0.0,
             clv_strength: 0.0,
             range_atr: 0.0,
@@ -163,6 +166,7 @@ pub fn assess_candle_conviction(
             score: 0.0,
             adaptive_floor: BASE_WEAK_QUANTILE,
             is_weak: true,
+            is_climax_exhaustion: false,
             body_ratio: 0.0,
             clv_strength: 0.0,
             range_atr: 0.0,
@@ -216,10 +220,13 @@ pub fn assess_candle_conviction(
     };
 
     let is_weak = score + 1e-9 < adaptive_floor;
+    let is_climax_exhaustion =
+        hist_len >= 12 && regime_tightening >= 0.0 && p_ratr >= 0.90 && range_atr >= 1.8;
     CandleConvictionAssessment {
         score,
         adaptive_floor,
         is_weak,
+        is_climax_exhaustion,
         body_ratio,
         clv_strength,
         range_atr,
@@ -231,6 +238,13 @@ pub fn assess_candle_conviction(
 /// microstructure distribution and should NOT trigger a new LONG or SHORT entry.
 pub fn is_weak_candle(candles: &[Bar], i: usize) -> bool {
     assess_candle_conviction(candles, i, 0.0).is_weak
+}
+
+/// Returns `true` when bar `i` is an extreme climax/exhaustion spike candle
+/// (top-10% vertical range/ATR spike with `range_atr >= 1.8`) that should NOT
+/// trigger a new LONG or SHORT entry in mean-reverting/choppy regimes.
+pub fn is_climax_exhaustion_candle(candles: &[Bar], i: usize) -> bool {
+    assess_candle_conviction(candles, i, 0.0).is_climax_exhaustion
 }
 
 
@@ -274,5 +288,53 @@ mod tests {
         assert!(!is_downtrend(101.0, 96.0, 100.0));
         assert!(!is_downtrend(95.0, 102.0, 100.0));
         assert!(!is_downtrend(f64::NAN, 96.0, 100.0));
+    }
+
+    #[test]
+    fn climax_exhaustion_flags_extreme_spikes_and_allows_normal_breakouts() {
+        let mut candles = Vec::new();
+        for idx in 0..24 {
+            candles.push(Bar {
+                ts: 1_700_000_000 + (idx as i64) * 1800,
+                open: 100.0,
+                high: 105.0,
+                low: 95.0,
+                close: 102.0,
+                volume: 100.0,
+            });
+        }
+
+        // Normal strong breakout candle: range = 13.0 vs prior ATR = 10.0 (range_atr = 1.3 < 1.8)
+        let mut breakout_candles = candles.clone();
+        breakout_candles.push(Bar {
+            ts: 1_700_000_000 + 24 * 1800,
+            open: 101.0,
+            high: 113.0,
+            low: 100.0,
+            close: 112.0,
+            volume: 150.0,
+        });
+        let breakout_idx = breakout_candles.len() - 1;
+        let breakout_eval = assess_candle_conviction(&breakout_candles, breakout_idx, 0.0);
+        assert!(!breakout_eval.is_weak);
+        assert!(!breakout_eval.is_climax_exhaustion);
+        assert!(!is_climax_exhaustion_candle(&breakout_candles, breakout_idx));
+
+        // Extreme climax-spike candle: range = 25.0 vs prior ATR = 10.0 (range_atr = 2.5 >= 1.8, p_ratr = 1.0 >= 0.90)
+        let mut climax_candles = candles;
+        climax_candles.push(Bar {
+            ts: 1_700_000_000 + 24 * 1800,
+            open: 101.0,
+            high: 125.0,
+            low: 100.0,
+            close: 124.0,
+            volume: 300.0,
+        });
+        let climax_idx = climax_candles.len() - 1;
+        assert!(is_climax_exhaustion_candle(&climax_candles, climax_idx));
+        assert!(assess_candle_conviction(&climax_candles, climax_idx, 0.0).is_climax_exhaustion);
+        assert!(assess_candle_conviction(&climax_candles, climax_idx, 0.12).is_climax_exhaustion);
+        // Clean directional trend (regime_tightening < 0.0) does not flag climax exhaustion
+        assert!(!assess_candle_conviction(&climax_candles, climax_idx, -0.05).is_climax_exhaustion);
     }
 }

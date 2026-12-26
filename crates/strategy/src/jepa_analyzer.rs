@@ -50,6 +50,8 @@ pub struct JepaBarTag {
     #[serde(default)]
     pub weak_candle: bool,
     #[serde(default)]
+    pub climax_exhaustion: bool,
+    #[serde(default)]
     pub candle_conviction_score: f64,
     #[serde(default)]
     pub adaptive_conviction_floor: f64,
@@ -217,6 +219,7 @@ pub fn tag_candles_jepa(candles: &[Bar]) -> Vec<JepaBarTag> {
             ema_slope,
             atr_pct,
             weak_candle: conviction.is_weak,
+            climax_exhaustion: conviction.is_climax_exhaustion,
             candle_conviction_score: conviction.score,
             adaptive_conviction_floor: conviction.adaptive_floor,
             body_ratio: conviction.body_ratio,

@@ -3023,7 +3023,9 @@ fn entry_signal_short(
     slow: Option<&[f64]>,
     volatility_atrs: Option<&[f64]>,
 ) -> bool {
-    if crate::signals::is_weak_candle(candles, i) {
+    if crate::signals::is_weak_candle(candles, i)
+        || crate::signals::is_climax_exhaustion_candle(candles, i)
+    {
         return false;
     }
     match entry {
@@ -3302,7 +3304,9 @@ fn entry_signal(
     slow: Option<&[f64]>,
     volatility_atrs: Option<&[f64]>,
 ) -> bool {
-    if crate::signals::is_weak_candle(candles, i) {
+    if crate::signals::is_weak_candle(candles, i)
+        || crate::signals::is_climax_exhaustion_candle(candles, i)
+    {
         return false;
     }
     match entry {
@@ -3919,16 +3923,17 @@ mod tests {
     fn volatility_expansion_catches_causal_internal_range_pump() {
         let mut candles = bars(&[100.0; 20]);
         // A V-shaped recovery remains below the prior 8/16-bar highs, so a
-        // breakout family must not fire. The completed bullish expansion does.
+        // breakout family must not fire. The completed bullish expansion does
+        // (sized below the 1.8x ATR climax-exhaustion gate).
         candles[18] = Bar::new(1_700_000_000 + 18 * 1_800, 96.0, 96.5, 95.0, 95.5, 1.0);
-        candles[19] = Bar::new(1_700_000_000 + 19 * 1_800, 95.5, 100.0, 95.0, 99.0, 1.0);
+        candles[19] = Bar::new(1_700_000_000 + 19 * 1_800, 95.5, 99.2, 95.5, 98.8, 1.0);
         let breakout = AlternativeEntry::Breakout {
             lookback: 8,
             buffer_pct: 0.0,
         };
         let expansion = AlternativeEntry::VolatilityExpansion {
             atr_period: 4,
-            min_range_atr: 1.8,
+            min_range_atr: 1.3,
             min_close_change_pct: 0.01,
         };
         assert!(!alternative_entry_signal_at(breakout, 19, &candles));
