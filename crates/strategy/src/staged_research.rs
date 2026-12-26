@@ -5,7 +5,6 @@
 //! separate so entry selection cannot be contaminated by exit selection, and
 //! every stage scores the same complete five-day window.
 
-#![allow(dead_code)]
 #![allow(clippy::vec_init_then_push, clippy::single_element_loop)]
 
 use crate::alternative_grid::{AlternativeEntry, AlternativeGridParams};
@@ -761,6 +760,7 @@ fn entry_only_pool(
 /// multi-entry candidate is projected to one entry family at a time so the
 /// discovery result is attributable to an entry/exit family pair rather than
 /// to an accidental mixture of unrelated signals.
+#[cfg(test)]
 fn family_pair_discovery_pool(
     config: StagedResearchConfig,
     bounds: RandomizedResearchBounds,
@@ -854,6 +854,7 @@ fn family_pair_discovery_pool(
     validate_discovery_pool(pool)
 }
 
+#[cfg(test)]
 fn validate_discovery_pool(
     pool: Vec<(AlternativeGridParams, Vec<String>)>,
 ) -> Result<Vec<(AlternativeGridParams, Vec<String>)>, String> {
@@ -865,6 +866,7 @@ fn validate_discovery_pool(
     Ok(pool)
 }
 
+#[cfg(test)]
 fn template_params(
     entries: Vec<AlternativeEntry>,
     exit: crate::alternative_grid::GridExitFamily,
@@ -877,6 +879,7 @@ fn template_params(
     }
 }
 
+#[cfg(test)]
 fn registered_hypothesis_templates() -> Vec<(String, AlternativeGridParams)> {
     use crate::hypotheses::{EntryFamily, ExitModel, registered_hypotheses};
     registered_hypotheses()
@@ -946,6 +949,7 @@ fn registered_hypothesis_templates() -> Vec<(String, AlternativeGridParams)> {
 /// One deterministic representative for every active non-cross entry in the
 /// supported indicator vocabulary. Parameter optimization happens later; the
 /// values here only establish family coverage and a valid causal template.
+#[cfg(test)]
 fn supported_entry_templates() -> Vec<(String, Vec<AlternativeEntry>)> {
     vec![
         (
@@ -1091,6 +1095,7 @@ fn supported_entry_templates() -> Vec<(String, Vec<AlternativeEntry>)> {
     ]
 }
 
+#[cfg(test)]
 fn supported_exit_templates() -> Vec<crate::alternative_grid::GridExitFamily> {
     use crate::alternative_grid::{CrossDownOverride, GridExitFamily, RatchetMode};
     vec![
@@ -1140,92 +1145,12 @@ fn supported_exit_templates() -> Vec<crate::alternative_grid::GridExitFamily> {
     ]
 }
 
-/// Generate parameter candidates only for the family pairs retained by Stage 1.
-/// The family key is checked after projection, so changing a parameter can
-/// never silently turn an optimization candidate into another strategy family.
-fn pair_parameter_optimization_pool(
-    config: StagedResearchConfig,
-    bounds: RandomizedResearchBounds,
-    seed: u64,
-    winners: &[&StagedCandidateReport],
-) -> Result<Vec<(AlternativeGridParams, Vec<String>)>, String> {
-    let parent_count = winners.len().min(config.candidates_per_stage).max(1);
-    let base_count = config.candidates_per_stage / parent_count;
-    let remainder = config.candidates_per_stage % parent_count;
-    let sample_count = config.candidates_per_stage.saturating_mul(16).max(128);
-    let sampled = sample_randomized_candidates(
-        RandomizedResearchConfig {
-            seed,
-            candidate_count: sample_count,
-            capital: config.capital,
-            allocation: config.allocation,
-            slippage_bps: config.slippage_bps,
-            commission: config.commission,
-        },
-        bounds,
-    )?;
-    let mut pool = Vec::with_capacity(config.candidates_per_stage);
-    for (parent_index, parent) in winners.iter().take(parent_count).enumerate() {
-        let requested = (base_count + usize::from(parent_index < remainder)).max(1);
-        let target_key = pair_family_key(&parent.params);
-        let mut seen = HashSet::new();
-        // Keep the discovered system itself as a valid parameter baseline.
-        pool.push((parent.params.clone(), vec![parent.candidate_id.clone()]));
-        seen.insert(parameter_key(&parent.params));
-
-        for sampled_candidate in &sampled {
-            let mut params = sampled_candidate.clone();
-            // The discovered entry stack is immutable at this pass. This is
-            // what allows a multi-indicator template to receive parameter
-            // optimization without collapsing into a different family.
-            params.entries = parent.params.entries.clone();
-            if pair_family_key(&params) != target_key {
-                continue;
-            }
-            if seen.insert(parameter_key(&params)) {
-                pool.push((params, vec![parent.candidate_id.clone()]));
-                if pool
-                    .iter()
-                    .filter(|(_, parents)| parents == &vec![parent.candidate_id.clone()])
-                    .count()
-                    >= requested
-                {
-                    break;
-                }
-            }
-        }
-        // Sparse family sampling must not drop a retained pair.  Local entry
-        // mutations remain inside the same family and are deterministic.
-        if pool
-            .iter()
-            .filter(|(_, parents)| parents == &vec![parent.candidate_id.clone()])
-            .count()
-            < requested
-        {
-            for entries in seed_entry_mutations(&parent.params.entries, bounds) {
-                let mut params = parent.params.clone();
-                params.entries = entries;
-                if pair_family_key(&params) == target_key && seen.insert(parameter_key(&params)) {
-                    pool.push((params, vec![parent.candidate_id.clone()]));
-                }
-                if pool
-                    .iter()
-                    .filter(|(_, parents)| parents == &vec![parent.candidate_id.clone()])
-                    .count()
-                    >= requested
-                {
-                    break;
-                }
-            }
-        }
-    }
-    Ok(pool)
-}
-
+#[cfg(test)]
 fn parameter_key(params: &AlternativeGridParams) -> String {
     serde_json::to_string(params).expect("strategy parameters are serializable")
 }
 
+#[cfg(test)]
 fn explicit_strategy_family(params: &AlternativeGridParams) -> String {
     let key = parameter_key(params);
     if let Some((id, _)) = registered_hypothesis_templates()
@@ -1238,6 +1163,7 @@ fn explicit_strategy_family(params: &AlternativeGridParams) -> String {
     }
 }
 
+#[cfg(test)]
 fn entry_family_name(entries: &[AlternativeEntry]) -> &'static str {
     entry_scenario_family(&AlternativeGridParams {
         direction: crate::model::TradeDirection::Long,
@@ -1255,6 +1181,7 @@ fn entry_family_name(entries: &[AlternativeEntry]) -> &'static str {
     })
 }
 
+#[cfg(test)]
 fn pair_family_key(params: &AlternativeGridParams) -> String {
     let dir = match params.direction {
         crate::model::TradeDirection::Long => "long",
@@ -1268,46 +1195,13 @@ fn pair_family_key(params: &AlternativeGridParams) -> String {
     )
 }
 
+#[cfg(test)]
 fn entry_stack_family_name(entries: &[AlternativeEntry]) -> String {
     entries
         .iter()
         .map(|entry| entry_family_name(std::slice::from_ref(entry)))
         .collect::<Vec<_>>()
         .join("+")
-}
-
-/// Select the strongest distinct complete systems, rather than selecting
-/// distinct entry families and then pairing them with unrelated exits.
-fn select_pair_finalists(stage: &mut ResearchStageReport, limit: usize) -> Vec<String> {
-    let mut selected = Vec::new();
-    let mut families = HashSet::new();
-    let mut entry_families = HashSet::new();
-    let mut exit_families = HashSet::new();
-    stage.candidates.sort_by(|left, right| {
-        rank_with_regimes_and_affinity(left, right, &HashMap::new(), 0, MarketRegime::Unknown, None)
-    });
-    for candidate in &mut stage.candidates {
-        if selected.len() >= limit {
-            break;
-        }
-        let pair = pair_family_key(&candidate.params);
-        // The public finalist contract exposes the primary entry indicator;
-        // keep those primary families distinct while allowing the candidate
-        // itself to contain additional indicator-combination entries.
-        let entry = entry_family_name(&candidate.params.entries);
-        let exit = exit_scenario_family(&candidate.params);
-        let distinct_family = if stage.stage == ResearchStageKind::EntryFinalists {
-            entry_families.insert(entry)
-        } else {
-            exit_families.insert(exit)
-        };
-        if families.insert(pair) && distinct_family {
-            candidate.selected_as_finalist = true;
-            selected.push(candidate.candidate_id.clone());
-        }
-    }
-    stage.finalist_ids = selected.clone();
-    selected
 }
 
 fn seed_entry_mutations(
@@ -1573,77 +1467,6 @@ fn seed_entry_mutations(
     variants
 }
 
-fn seed_exit_grid_mutations(
-    winner: &AlternativeGridParams,
-    bounds: RandomizedResearchBounds,
-) -> Vec<AlternativeGridParams> {
-    let mut variants = vec![winner.clone()];
-    for delta in [-1_isize, 1] {
-        let mut mutated = winner.clone();
-        mutated.levels = (winner.levels as isize + delta)
-            .clamp(bounds.grid_levels.0 as isize, bounds.grid_levels.1 as isize)
-            as usize;
-        if mutated.validate_for_promotion().is_ok() {
-            variants.push(mutated);
-        }
-    }
-    for delta in [-2_isize, 2] {
-        let mut mutated = winner.clone();
-        mutated.safety_ema_fast = (winner.safety_ema_fast as isize + delta)
-            .clamp(bounds.ema_fast.0 as isize, bounds.ema_fast.1 as isize)
-            as usize;
-        mutated.safety_ema_slow = (winner.safety_ema_slow as isize + delta)
-            .clamp(bounds.ema_slow.0 as isize, bounds.ema_slow.1 as isize)
-            as usize;
-        if mutated.validate_for_promotion().is_ok() {
-            variants.push(mutated);
-        }
-    }
-    // Wire JEPA LearnedImprovement stop-loss / trailing-stop bounds into exit refinement.
-    for (stop_pct, atr_mult, trail_pct) in
-        [(0.012_f64, 2.25_f64, 0.0102_f64), (0.0132, 1.75, 0.0112)]
-    {
-        let mut mutated = winner.clone();
-        let mut changed = false;
-        for exit in &mut mutated.exits {
-            match exit {
-                crate::GridExitFamily::AtrTrailing { multiplier, .. } => {
-                    *multiplier = atr_mult.clamp(bounds.atr_multiplier.0, bounds.atr_multiplier.1);
-                    changed = true;
-                }
-                crate::GridExitFamily::SupertrendTrail { multiplier, .. } => {
-                    *multiplier = atr_mult.clamp(bounds.atr_multiplier.0, bounds.atr_multiplier.1);
-                    changed = true;
-                }
-                crate::GridExitFamily::Ratchet {
-                    activation_pct,
-                    offset,
-                    ..
-                } => {
-                    *activation_pct =
-                        stop_pct.clamp(bounds.exit_profit_pct.0, bounds.exit_profit_pct.1);
-                    *offset = trail_pct.clamp(0.002, 0.03);
-                    changed = true;
-                }
-                _ => {}
-            }
-        }
-        if !changed
-            && let crate::GridConstruction::Percentage { spacing_pct } = &mut mutated.construction
-        {
-            *spacing_pct = stop_pct.clamp(
-                bounds.percentage_spacing_pct.0,
-                bounds.percentage_spacing_pct.1,
-            );
-            changed = true;
-        }
-        if changed && mutated.validate_for_promotion().is_ok() {
-            variants.push(mutated);
-        }
-    }
-    variants
-}
-
 #[allow(clippy::too_many_arguments)]
 fn evaluate_stage(
     symbol: &str,
@@ -1862,7 +1685,7 @@ fn bounded_stage_pool<T>(mut candidates: Vec<T>, budget: usize) -> Vec<T> {
     candidates
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn select_stage_finalists(
     stage: ResearchStageKind,
     evaluated: &mut [StagedCandidateReport],
@@ -1871,6 +1694,7 @@ fn select_stage_finalists(
     select_stage_finalists_with_regimes(stage, evaluated, limit, &HashMap::new(), 0)
 }
 
+#[cfg(test)]
 fn select_stage_finalists_with_regimes(
     stage: ResearchStageKind,
     evaluated: &mut [StagedCandidateReport],
@@ -2606,6 +2430,7 @@ fn build_regime_ordered_variants(
 /// Mutate profitable complete combinations. The bounded variants cover entry,
 /// exit, exposure/grid, and multi-exit dimensions while retaining canonical
 /// validity and the mandatory EMA safety exit.
+#[cfg(test)]
 fn risk_refinements(
     symbol: &str,
     candles: &[Bar],
@@ -2615,6 +2440,7 @@ fn risk_refinements(
     risk_refinements_with_config_root(symbol, candles, config, stage, None)
 }
 
+#[cfg(test)]
 fn risk_refinements_with_config_root(
     symbol: &str,
     candles: &[Bar],
@@ -2738,6 +2564,7 @@ fn risk_refinements_with_config_root(
     Ok(offspring)
 }
 
+#[cfg(test)]
 fn risk_refinement_eligible(total_return_pct: f64, max_drawdown_pct: f64) -> bool {
     total_return_pct.is_finite()
         && total_return_pct > 0.0

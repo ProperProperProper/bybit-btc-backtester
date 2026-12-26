@@ -1100,19 +1100,21 @@ pub fn load_promoted_params_for_direction(
 
 /// Immutable promotion evidence. The digest binds the exact replay, research
 /// provenance and baseline, including all floating point fields.
+#[cfg(test)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct StagedPromotionEvidence {
     pub report: crate::staged_backtester::StagedBacktestReport,
     pub baseline: BacktestResult,
 }
 
+#[cfg(test)]
 fn evidence_digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[cfg(test)]
 impl StagedPromotionEvidence {
-    #[allow(dead_code)]
     fn encode(
         report: &crate::staged_backtester::StagedBacktestReport,
         baseline: &BacktestResult,
@@ -1125,7 +1127,6 @@ impl StagedPromotionEvidence {
         Ok(serde_json::to_vec(&Record { report, baseline })?)
     }
 
-    #[allow(dead_code)]
     pub fn save(
         root: &Path,
         report: &crate::staged_backtester::StagedBacktestReport,
@@ -1145,7 +1146,6 @@ impl StagedPromotionEvidence {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn load(root: &Path, digest: &str) -> Result<Self> {
         let bytes: Vec<u8> = open_param_db(root)?.query_row(
             "SELECT evidence FROM staged_promotion_evidence WHERE digest=?1",
