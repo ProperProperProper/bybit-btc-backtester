@@ -11,6 +11,7 @@ pub mod exits;
 pub mod governor;
 pub mod isolated_margin;
 pub mod jepa_analyzer;
+pub mod jepa_playbook;
 pub mod model;
 pub mod randomized_research;
 pub mod rust_jepa;
@@ -48,6 +49,10 @@ pub use jepa_analyzer::{
     JepaAnalysisReport, JepaBarTag, JepaRegime, LearnedImprovement, LearnedStrategyEntry,
     MAX_STRATEGY_BAG_ENTRIES, RegimePerformance, StrategyBag, analyze_winner_with_jepa,
     load_strategy_bag, tag_candles_jepa, update_strategy_bag,
+};
+pub use jepa_playbook::{
+    JepaRegimePlaybook, RegimeDynamics, RegimePlaybookEntry, RegimeStrategySpecialist,
+    build_jepa_regime_playbook, compute_regime_dynamics, save_jepa_regime_playbook,
 };
 pub use model::{
     BacktestResult, DEFAULT_TESTING_BALANCE, EntryFamily, ExitModel, FIVE_ENTRY_ROUTER_FAMILIES,

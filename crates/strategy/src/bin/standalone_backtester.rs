@@ -53,6 +53,7 @@ struct AppState {
     report: Option<StagedResearchReport>,
     candles: Vec<tr_core::Bar>,
     jepa_analysis: Option<tr_strategy::JepaAnalysisReport>,
+    jepa_playbook: Option<tr_strategy::JepaRegimePlaybook>,
     timeframe_comparison: Vec<TimeframeComparisonEntry>,
     strategy_bag_count: usize,
     next_run_at: Option<Instant>,
@@ -529,12 +530,24 @@ fn start(state: Arc<Mutex<AppState>>, db: PathBuf) {
                         cvar_loss
                     );
                 }
+                let playbook = tr_strategy::build_jepa_regime_playbook(
+                    &candles,
+                    report.window.interval_minutes,
+                    &report,
+                );
+                let runtime_playbook_path =
+                    tr_data::runtime_dir().join("jepa_regime_playbook.json");
+                let _ = tr_strategy::save_jepa_regime_playbook(&playbook, &runtime_playbook_path);
+                let config_playbook_path = Path::new("config/jepa_regime_playbook.json");
+                let _ = tr_strategy::save_jepa_regime_playbook(&playbook, config_playbook_path);
+
                 save_persisted_state(&report, &jepa_analysis, &timeframe_comparison);
                 append_history_entry(&report);
                 s.candles = candles;
                 s.timeframe_comparison = timeframe_comparison;
                 s.report = Some(report);
                 s.jepa_analysis = jepa_analysis;
+                s.jepa_playbook = Some(playbook);
                 s.strategy_bag_count = bag_count;
                 s.state = RunState::Complete { run_id: id };
                 s.next_run_at = Some(Instant::now() + Duration::from_secs(15 * 60));
@@ -784,6 +797,10 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<AppState>>, db: PathBuf) -> Re
             let entries = load_history_entries(50);
             reply(stream, "200 OK", &entries)
         }
+        (Some("GET"), Some("/playbook")) => {
+            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+            reply(stream, "200 OK", &s.jepa_playbook)
+        }
         (Some("GET"), Some("/analysis")) => {
             let s = state.lock().unwrap_or_else(|e| e.into_inner());
             let bag_path = strategy_bag_path(&db);
@@ -883,6 +900,7 @@ fn main() -> Result<()> {
         report: initial_report,
         candles: initial_candles,
         jepa_analysis: initial_jepa,
+        jepa_playbook: None,
         timeframe_comparison: initial_comparison,
         strategy_bag_count: bag_count,
         next_run_at: None,
@@ -989,6 +1007,7 @@ mod tests {
             report: None,
             candles: Vec::new(),
             jepa_analysis: None,
+            jepa_playbook: None,
             timeframe_comparison: Vec::new(),
             strategy_bag_count: 0,
             next_run_at: None,
