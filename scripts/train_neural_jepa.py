@@ -799,6 +799,7 @@ def main() -> int:
     target_enc.load_state_dict(context_enc.state_dict())
     for p in target_enc.parameters():
         p.requires_grad_(False)
+    target_enc.eval()
 
     opt = torch.optim.AdamW(
         list(context_enc.parameters()) + list(predictor.parameters()),

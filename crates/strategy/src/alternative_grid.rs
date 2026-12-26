@@ -2014,7 +2014,12 @@ fn run_replay_core(
         remaining_quantity: open.qty,
         entry_fee: open.entry_fee,
     });
-    let ending_equity = cash;
+    let ending_equity = equity(
+        cash,
+        position.as_ref(),
+        candles[score_end - 1].close,
+        leverage,
+    );
     let wins = trades.iter().filter(|trade| trade.net_pnl > 0.0).count();
     let gross_profit: f64 = trades
         .iter()
