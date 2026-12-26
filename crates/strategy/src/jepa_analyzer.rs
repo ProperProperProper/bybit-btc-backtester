@@ -2,7 +2,7 @@
 //! and winning backtest candidates, with persistent strategy bag storage.
 
 use crate::alternative_grid::AlternativeGridParams;
-use crate::staged_research::{StagedCandidateReport, StagedResearchReport};
+use crate::staged_research::StagedCandidateReport;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -38,16 +38,6 @@ impl JepaRegime {
             Self::HighVolChop,
         ]
     }
-
-    /// Hard rule: NEVER allow SHORT entries during an uptrend (`TrendingUp`).
-    pub const fn allows_short_entry(self) -> bool {
-        !matches!(self, Self::TrendingUp)
-    }
-
-    /// Hard rule: NEVER allow LONG entries during a downtrend (`TrendingDown`).
-    pub const fn allows_long_entry(self) -> bool {
-        !matches!(self, Self::TrendingDown)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,20 +59,6 @@ pub struct JepaBarTag {
     pub range_atr: f64,
     #[serde(default)]
     pub rel_volume: f64,
-}
-
-impl JepaBarTag {
-    /// Hard rule: NEVER allow SHORT entries during an uptrend (`TrendingUp` or positive EMA slope)
-    /// or on a weak candle.
-    pub fn allows_short_entry(&self) -> bool {
-        !self.weak_candle && self.regime.allows_short_entry() && self.ema_slope <= 0.0
-    }
-
-    /// Hard rule: NEVER allow LONG entries during a downtrend (`TrendingDown` or negative EMA slope)
-    /// or on a weak candle.
-    pub fn allows_long_entry(&self) -> bool {
-        !self.weak_candle && self.regime.allows_long_entry() && self.ema_slope >= 0.0
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,14 +226,6 @@ pub fn tag_candles_jepa(candles: &[Bar]) -> Vec<JepaBarTag> {
     }
 
     tags
-}
-
-/// Finds the winning combined Long + Short candidate in a `StagedResearchReport`.
-/// Never falls back to a single-direction finalist.
-pub fn select_winning_candidate(
-    report: &StagedResearchReport,
-) -> Option<&crate::staged_research::CombinedLongShortReport> {
-    report.combined_long_short.as_ref()
 }
 
 /// Analyzes the winning candidate's trades against JEPA-tagged candles.
@@ -486,155 +454,5 @@ pub fn update_strategy_bag(
     Ok(bag)
 }
 
-/// Estimates JEPA distributional regime uncertainty over the trailing `lookback`
-/// bars using deterministic micro-jitter perturbations.
-///
-/// Higher dispersion across perturbed latent trajectories (regime flips, EMA slope
-/// variance, and prediction-error dispersion) indicates a chop/noise regime where
-/// directional conviction is weak. Returns a finite score in `[0.0, 1.0]`.
-pub fn estimate_regime_uncertainty(bars: &[Bar], lookback: usize) -> f64 {
-    if bars.len() < 3 || lookback < 3 {
-        return 0.0;
-    }
-    let start = bars.len().saturating_sub(lookback);
-    let window = &bars[start..];
-    let n = window.len();
-    let base_tags = tag_candles_jepa(window);
-    if base_tags.is_empty() {
-        return 0.0;
-    }
 
-    // Deterministic micro-jitter amplitudes (5 perturbations, ~5-15 bps).
-    const PERTURBATION_SCALES: [f64; 5] = [0.0005, -0.0005, 0.0010, -0.0010, 0.0015];
-    let mut total_regime_flips = 0.0_f64;
-    let mut total_slope_disp = 0.0_f64;
-    let mut total_err_disp = 0.0_f64;
 
-    let mut perturbed = Vec::with_capacity(n);
-    for (k, &scale) in PERTURBATION_SCALES.iter().enumerate() {
-        perturbed.clear();
-        for (i, b) in window.iter().enumerate() {
-            // Deterministic alternating phase per (perturbation, bar).
-            let phase = ((i.wrapping_mul(31).wrapping_add(k.wrapping_mul(17))) % 7) as f64 - 3.0;
-            let jitter = 1.0 + scale * (phase / 3.0);
-            let base_close = if b.close.is_finite() && b.close > 0.0 { b.close } else { 1.0 };
-            let base_open = if b.open.is_finite() && b.open > 0.0 { b.open } else { base_close };
-            let base_high = if b.high.is_finite() && b.high > 0.0 { b.high } else { base_close };
-            let base_low = if b.low.is_finite() && b.low > 0.0 { b.low } else { base_close };
-            let close = (base_close * jitter).max(1e-6);
-            let open = (base_open * (1.0 - 0.5 * scale * (phase / 3.0))).max(1e-6);
-            let high = (base_high * jitter).max(open).max(close);
-            let low = (base_low * jitter).min(open).min(close).max(1e-6);
-            perturbed.push(Bar {
-                ts: b.ts,
-                open,
-                high,
-                low,
-                close,
-                volume: b.volume,
-            });
-        }
-        let p_tags = tag_candles_jepa(&perturbed);
-        let mut flips = 0usize;
-        let mut slope_diff_sum = 0.0_f64;
-        let mut err_diff_sum = 0.0_f64;
-        for (base, pert) in base_tags.iter().zip(p_tags.iter()) {
-            if base.regime != pert.regime {
-                flips += 1;
-            }
-            slope_diff_sum += (base.ema_slope - pert.ema_slope).abs();
-            err_diff_sum += (base.prediction_error - pert.prediction_error).abs();
-        }
-        total_regime_flips += flips as f64 / n as f64;
-        total_slope_disp += slope_diff_sum / n as f64;
-        total_err_disp += err_diff_sum / n as f64;
-    }
-
-    let k_f = PERTURBATION_SCALES.len() as f64;
-    let flip_rate = total_regime_flips / k_f;
-    // Normalize slope dispersion relative to the trend threshold (0.0018) and
-    // prediction-error dispersion relative to 1.0.
-    let norm_slope_disp = ((total_slope_disp / k_f) / 0.0018).min(1.0);
-    let norm_err_disp = (total_err_disp / k_f).min(1.0);
-
-    (0.55 * flip_rate + 0.25 * norm_slope_disp + 0.20 * norm_err_disp).clamp(0.0, 1.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_bar(ts: i64, open: f64, high: f64, low: f64, close: f64) -> Bar {
-        Bar {
-            ts,
-            open,
-            high,
-            low,
-            close,
-            volume: 100.0,
-        }
-    }
-
-    #[test]
-    fn regime_uncertainty_is_higher_for_chop_than_clean_trend() {
-        // Clean steady uptrend
-        let mut trend_bars = Vec::with_capacity(40);
-        let mut price = 50_000.0;
-        for i in 0..40 {
-            let next = price * 1.006;
-            trend_bars.push(make_bar(
-                1_700_000_000 + i * 1800,
-                price,
-                next * 1.001,
-                price * 0.999,
-                next,
-            ));
-            price = next;
-        }
-
-        // Noisy chop hovering right around the trend/mean-reversion boundary
-        let mut chop_bars = Vec::with_capacity(40);
-        let base = 50_000.0;
-        for i in 0..40 {
-            let swing = if i % 2 == 0 { 1.0022 } else { 0.9978 };
-            let c = base * swing;
-            chop_bars.push(make_bar(
-                1_700_000_000 + i * 1800,
-                base,
-                c.max(base) * 1.001,
-                c.min(base) * 0.999,
-                c,
-            ));
-        }
-
-        let u_trend = estimate_regime_uncertainty(&trend_bars, 40);
-        let u_chop = estimate_regime_uncertainty(&chop_bars, 40);
-
-        assert!((0.0..=1.0).contains(&u_trend));
-        assert!((0.0..=1.0).contains(&u_chop));
-        assert!(
-            u_chop > u_trend,
-            "expected chop uncertainty ({u_chop}) > trend uncertainty ({u_trend})"
-        );
-    }
-
-    #[test]
-    fn regime_uncertainty_handles_short_slices_and_is_deterministic() {
-        assert_eq!(estimate_regime_uncertainty(&[], 20), 0.0);
-        let two_bars = vec![
-            make_bar(100, 100.0, 101.0, 99.0, 100.5),
-            make_bar(200, 100.5, 102.0, 100.0, 101.5),
-        ];
-        assert_eq!(estimate_regime_uncertainty(&two_bars, 20), 0.0);
-
-        let bars: Vec<Bar> = (0..12)
-            .map(|i| {
-                let c = 100.0 + if i % 2 == 0 { 0.5 } else { -0.5 };
-                make_bar(i * 1800, 100.0, 101.0, 99.0, c)
-            })
-            .collect();
-        let a = estimate_regime_uncertainty(&bars, 10);
-        let b = estimate_regime_uncertainty(&bars, 10);
-        assert_eq!(a, b);
-    }
-}

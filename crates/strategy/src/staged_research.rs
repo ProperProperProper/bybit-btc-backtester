@@ -19,7 +19,6 @@ use crate::randomized_research::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -33,20 +32,6 @@ pub const STAGED_COMBINATION_BUDGET: usize = 20_000;
 pub const STAGED_PARAMETER_REFINEMENT_BUDGET: usize = 20_000;
 pub const DETERMINISTIC_JEPA_VERSION: &str = "deterministic-v3";
 pub const STAGED_STAGE_DEADLINE_SECS: u64 = 86_400;
-
-/// Risk-directed refinement is deliberately a single bounded pass.  It is
-/// not a second optimizer and may not recursively refine its own offspring.
-// Risk refinement and promotion both use the shared hard drawdown ceiling.
-/// Fresh, auditable seed for each persisted research cycle. A given cycle is
-/// reproducible after restart; the next rolling-24h cycle explores a new population.
-pub fn cycle_seed(cycle: u64) -> u64 {
-    let mut value = 0x5EED_4C7B_2026_0004_u64 ^ cycle.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    value ^= value >> 30;
-    value = value.wrapping_mul(0xBF58476D1CE4E5B9);
-    value ^= value >> 27;
-    value = value.wrapping_mul(0x94D049BB133111EB);
-    value ^ (value >> 31)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -149,15 +134,6 @@ impl RegimeStrategyAffinity {
             .get(&Self::key(regime, family))
             .copied()
             .unwrap_or(0.0)
-    }
-
-    pub fn record(&mut self, regime: MarketRegime, family: &str, score: f64) {
-        if !score.is_finite() {
-            return;
-        }
-        const ALPHA: f64 = 0.15;
-        let entry = self.scores.entry(Self::key(regime, family)).or_insert(0.0);
-        *entry = (*entry) * (1.0 - ALPHA) + score * ALPHA;
     }
 }
 
@@ -287,98 +263,6 @@ pub struct StagedResearchReport {
 
 /// Runs complete entry/exit family-pair discovery, pair-constrained parameter
 /// optimization, and a final replay of the optimized pairs.  The public
-/// three-stage contract is intentionally retained: the stage names describe
-/// the hand-off points, while the implementation keeps family discovery and
-/// parameter optimization as separate passes.
-pub fn run_staged_research(
-    symbol: &str,
-    candles: &[Bar],
-    config: StagedResearchConfig,
-    bounds: RandomizedResearchBounds,
-) -> Result<StagedResearchReport, String> {
-    run_staged_research_with_seed_winner_progress(symbol, candles, config, bounds, None, None)
-}
-
-/// Runs independent entry and exit/ratchet searches, then complete
-/// combinations, optionally seeding Stage 1 and Stage 2 with a validated
-/// `previous_winner` and bounded local mutations around it.
-pub fn run_staged_research_with_seed_winner(
-    symbol: &str,
-    candles: &[Bar],
-    config: StagedResearchConfig,
-    bounds: RandomizedResearchBounds,
-    previous_winner: Option<&AlternativeGridParams>,
-) -> Result<StagedResearchReport, String> {
-    run_staged_research_with_seed_winner_progress(
-        symbol,
-        candles,
-        config,
-        bounds,
-        previous_winner,
-        None,
-    )
-}
-
-pub fn run_staged_research_with_seed_winner_progress(
-    symbol: &str,
-    candles: &[Bar],
-    config: StagedResearchConfig,
-    bounds: RandomizedResearchBounds,
-    previous_winner: Option<&AlternativeGridParams>,
-    progress: Option<&(dyn Fn(ResearchStageKind, usize, usize) + Sync)>,
-) -> Result<StagedResearchReport, String> {
-    run_staged_research_with_seed_winner_progress_in_dir(
-        symbol,
-        candles,
-        config,
-        bounds,
-        previous_winner,
-        progress,
-        Path::new("config"),
-    )
-}
-
-pub fn run_staged_research_for_interval(
-    symbol: &str,
-    candles: &[Bar],
-    config: StagedResearchConfig,
-    bounds: RandomizedResearchBounds,
-    interval_minutes: usize,
-) -> Result<StagedResearchReport, String> {
-    run_staged_research_with_seed_winner_progress_in_dir_for_interval(
-        symbol,
-        candles,
-        config,
-        bounds,
-        None,
-        None,
-        Path::new("config"),
-        interval_minutes,
-    )
-}
-
-/// Production entry point for staged research (30m default wrapper).
-pub fn run_staged_research_with_seed_winner_progress_in_dir(
-    symbol: &str,
-    candles: &[Bar],
-    config: StagedResearchConfig,
-    bounds: RandomizedResearchBounds,
-    previous_winner: Option<&AlternativeGridParams>,
-    progress: Option<&(dyn Fn(ResearchStageKind, usize, usize) + Sync)>,
-    affinity_dir: &Path,
-) -> Result<StagedResearchReport, String> {
-    run_staged_research_with_seed_winner_progress_in_dir_for_interval(
-        symbol,
-        candles,
-        config,
-        bounds,
-        previous_winner,
-        progress,
-        affinity_dir,
-        30,
-    )
-}
-
 /// Production entry point for staged research parameterized by `interval_minutes` (5, 15, or 30).
 #[allow(clippy::too_many_arguments)]
 pub fn run_staged_research_with_seed_winner_progress_in_dir_for_interval(
@@ -673,28 +557,6 @@ fn optimize_combined_long_short(
         short_allocation,
         result,
     })
-}
-
-pub fn persist_staged_research_report(
-    path: &Path,
-    report: &StagedResearchReport,
-) -> Result<(), String> {
-    if report.stages.len() != 3
-        || report.stages[0].stage != ResearchStageKind::EntryFinalists
-        || report.stages[1].stage != ResearchStageKind::ExitCandidates
-        || report.stages[2].stage != ResearchStageKind::EntryExitCombinations
-    {
-        return Err("refusing to persist incomplete staged research report".into());
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("creating report directory failed: {error}"))?;
-    }
-    let bytes = serde_json::to_vec(report)
-        .map_err(|error| format!("serializing report failed: {error}"))?;
-    fs::write(path, bytes).map_err(|error| format!("writing report failed: {error}"))
 }
 
 fn entry_only_pool(
@@ -1832,53 +1694,7 @@ fn exit_scenario_family(params: &AlternativeGridParams) -> &'static str {
     }
 }
 
-const JEPA_REGIME_AFFINITY_FILE: &str = "jepa_regime_affinity.json";
 
-pub fn load_regime_affinity(config_root: &Path) -> Result<RegimeStrategyAffinity, String> {
-    let path = config_root.join(JEPA_REGIME_AFFINITY_FILE);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RegimeStrategyAffinity::default());
-        }
-        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
-    };
-    serde_json::from_slice(&bytes).map_err(|error| {
-        format!(
-            "malformed regime affinity config {}: {error}",
-            path.display()
-        )
-    })
-}
-
-pub fn save_regime_affinity(
-    config_root: &Path,
-    affinity: &RegimeStrategyAffinity,
-) -> Result<(), String> {
-    let path = config_root.join(JEPA_REGIME_AFFINITY_FILE);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
-    }
-    let json = serde_json::to_vec_pretty(affinity)
-        .map_err(|error| format!("failed to encode regime affinity: {error}"))?;
-    // Readers load this file during research.  A truncate-then-write leaves a
-    // real (and otherwise valid) empty window in which they can observe EOF.
-    // Publish by rename so readers see either the old complete document or the
-    // new complete document.
-    let temp = path.with_extension(format!(
-        "json.tmp.{}.{}",
-        std::process::id(),
-        std::thread::current().name().unwrap_or("writer")
-    ));
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to recreate {}: {error}", parent.display()))?;
-    }
-    std::fs::write(&temp, json)
-        .and_then(|()| std::fs::rename(&temp, &path))
-        .map_err(|error| format!("failed to atomically write {}: {error}", path.display()))
-}
 
 fn qualifies(candidate: &StagedCandidateReport) -> bool {
     !candidate.result.contains_liquidation()
@@ -2569,12 +2385,6 @@ fn risk_refinement_eligible(total_return_pct: f64, max_drawdown_pct: f64) -> boo
         && (0.0..crate::model::MAX_FULL_WINDOW_DRAWDOWN_PCT).contains(&max_drawdown_pct)
 }
 
-/// Return a bounded causal risk score in [0, 1]. JEPA observes only completed
-/// candles and combines predicted adverse movement with forecast uncertainty.
-pub fn jepa_risk_assessment(candles: &[Bar]) -> Result<f64, String> {
-    jepa_risk_profile(candles, None).map(|(risk, _, _)| risk)
-}
-
 /// Return `(risk_score, regime, neural_capability_used)` for a completed candle
 /// window, optionally blending in an offline causal neural capability record.
 pub fn jepa_risk_profile(
@@ -2739,6 +2549,44 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn run_staged_research(
+        symbol: &str,
+        candles: &[Bar],
+        config: StagedResearchConfig,
+        bounds: RandomizedResearchBounds,
+    ) -> Result<StagedResearchReport, String> {
+        run_staged_research_with_seed_winner_progress_in_dir_for_interval(
+            symbol,
+            candles,
+            config,
+            bounds,
+            None,
+            None,
+            Path::new("config"),
+            30,
+        )
+    }
+
+    fn run_staged_research_with_seed_winner(
+        symbol: &str,
+        candles: &[Bar],
+        config: StagedResearchConfig,
+        bounds: RandomizedResearchBounds,
+        previous_winner: Option<&AlternativeGridParams>,
+    ) -> Result<StagedResearchReport, String> {
+        run_staged_research_with_seed_winner_progress_in_dir_for_interval(
+            symbol,
+            candles,
+            config,
+            bounds,
+            previous_winner,
+            None,
+            Path::new("config"),
+            30,
+        )
+    }
 
     fn synthetic_five_days() -> Vec<Bar> {
         (0..RESEARCH_WINDOW_35M_CANDLE_COUNT)
@@ -2864,12 +2712,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cycle_seeds_are_fresh_but_reproducible() {
-        assert_ne!(cycle_seed(0), cycle_seed(1));
-        assert_ne!(cycle_seed(1), cycle_seed(2));
-        assert_eq!(cycle_seed(7), cycle_seed(7));
-    }
+
 
     #[test]
     fn different_recorded_run_seeds_generate_distinct_reproducible_campaigns() {
@@ -3098,26 +2941,6 @@ mod tests {
         fragile.result.total_return_pct = 13.0;
         fragile.result.max_drawdown = 8.0;
         assert!(research_score(&supported.result) > research_score(&fragile.result));
-    }
-
-    #[test]
-    fn persisted_report_contains_stage_ids_seeds_bounds_and_reports() {
-        let report = run_staged_research(
-            "BTCUSDT",
-            &synthetic_five_days(),
-            test_config(),
-            RandomizedResearchBounds::default(),
-        )
-        .unwrap();
-        let path = std::env::temp_dir().join(format!("staged-research-{}.json", report.run_id));
-        persist_staged_research_report(&path, &report).unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("stage_id"));
-        assert!(raw.contains("parent_candidate_ids"));
-        assert!(raw.contains("stage_seed"));
-        assert!(raw.contains("bounds"));
-        assert!(!raw.contains("full_window_selection"));
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -3604,41 +3427,5 @@ mod tests {
                 .any(|candidate| candidate.params == winner),
             "Stage 2 must include previous_winner"
         );
-    }
-
-    #[test]
-    fn regime_affinity_updates_from_outcomes_and_persists_cleanly() {
-        let dir =
-            std::env::temp_dir().join(format!("jepa_regime_affinity_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let mut affinity = load_regime_affinity(&dir).unwrap();
-        assert!(affinity.scores.is_empty());
-
-        affinity.record(MarketRegime::Trend, "breakout", 8.0);
-        affinity.record(MarketRegime::Trend, "ratchet", 4.0);
-        save_regime_affinity(&dir, &affinity).unwrap();
-
-        let reloaded = load_regime_affinity(&dir).unwrap();
-        assert_eq!(reloaded, affinity);
-        assert!((reloaded.score(MarketRegime::Trend, "breakout") - 1.2).abs() < 1e-12);
-        assert!((reloaded.score(MarketRegime::Trend, "ratchet") - 0.6).abs() < 1e-12);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn malformed_regime_affinity_is_reported_instead_of_defaulted() {
-        let dir = std::env::temp_dir().join(format!(
-            "jepa_regime_affinity_malformed_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(JEPA_REGIME_AFFINITY_FILE), b"not json").unwrap();
-
-        let error = load_regime_affinity(&dir).unwrap_err();
-        assert!(error.contains("malformed regime affinity config"));
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

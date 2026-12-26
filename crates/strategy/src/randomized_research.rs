@@ -10,15 +10,11 @@
 use crate::alternative_grid::{
     ALT_GRID_SAFETY_EMA_FAST_BOUNDS, ALT_GRID_SAFETY_EMA_SLOW_BOUNDS, AlternativeEntry,
     AlternativeGridParams, CrossDownOverride, GridActivation, GridConstruction, GridExitFamily,
-    RatchetMode, TrancheSizing, canonical_exit_stack, run_alternative_grid_backtest,
+    RatchetMode, TrancheSizing, canonical_exit_stack,
 };
-use crate::ema_grid_optimizer::{RESEARCH_WINDOW_35M_CANDLE_COUNT, exact_trailing_five_day_35m};
-use crate::model::BacktestResult;
+use crate::ema_grid_optimizer::RESEARCH_WINDOW_35M_CANDLE_COUNT;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
-use std::path::Path;
-use tr_core::Bar;
 
 /// Randomized research must use the same production strategy cadence as paper
 /// execution. Keep this as an alias rather than a second independently
@@ -197,59 +193,6 @@ impl RandomizedResearchConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RandomizedCandidateEvaluation {
-    pub candidate_index: usize,
-    pub entry_family: String,
-    pub grid_family: String,
-    pub exit_family: String,
-    pub params: AlternativeGridParams,
-    pub result: BacktestResult,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RandomizedResearchWindow {
-    pub symbol: String,
-    pub interval_minutes: usize,
-    pub candle_count: usize,
-    pub expected_candle_count: usize,
-    pub start_ts: i64,
-    pub end_ts: i64,
-    pub seed: u64,
-    pub requested_candidates: usize,
-    pub unique_candidates: usize,
-    pub capital: f64,
-    pub allocation: f64,
-    pub slippage_bps: f64,
-    pub commission: f64,
-    pub fees_included: bool,
-    pub next_candle_execution: bool,
-    pub shared_order_engine: bool,
-    pub completed_candles_only: bool,
-    pub candle_data_hash: String,
-    pub bounds: RandomizedResearchBounds,
-    pub sampling_mode: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RandomizedResearchReport {
-    pub kind: String,
-    pub metadata: RandomizedResearchWindow,
-    pub evaluations: Vec<RandomizedCandidateEvaluation>,
-    pub exit_rankings: Vec<ExitFamilyRanking>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ExitFamilyRanking {
-    pub rank: usize,
-    pub exit_family: String,
-    pub candidate_count: usize,
-    pub best_candidate_index: usize,
-    pub best_return_pct: f64,
-    pub best_profit_factor: f64,
-    pub best_drawdown_pct: f64,
-}
-
 /// Samples valid, deduplicated entry/grid/exit candidates deterministically.
 pub fn sample_randomized_candidates(
     config: RandomizedResearchConfig,
@@ -287,82 +230,6 @@ pub fn sample_randomized_candidates(
         ));
     }
     Ok(candidates)
-}
-
-/// Replays every sampled candidate on the exact trailing five-day window.
-/// There is no ranking, selection, or promotion in this function.
-pub fn run_randomized_research(
-    symbol: &str,
-    candles: &[Bar],
-    config: RandomizedResearchConfig,
-    bounds: RandomizedResearchBounds,
-) -> Result<RandomizedResearchReport, String> {
-    let config = config.validate()?;
-    let bounds = bounds.validate()?;
-    let window = exact_trailing_five_day_35m(candles)?;
-    if window.len() != RANDOMIZED_RESEARCH_CANDLES {
-        return Err(format!(
-            "randomized research requires exactly {} candles",
-            RANDOMIZED_RESEARCH_CANDLES
-        ));
-    }
-    let candidates = sample_randomized_candidates(config, bounds)?;
-    let mut evaluations = Vec::with_capacity(candidates.len());
-    for (candidate_index, params) in candidates.into_iter().enumerate() {
-        let result = run_alternative_grid_backtest(
-            symbol,
-            RANDOMIZED_RESEARCH_INTERVAL_MINUTES,
-            &window,
-            params.clone(),
-            config.capital,
-            config.allocation,
-            config.slippage_bps,
-            config.commission,
-        )?;
-        evaluations.push(RandomizedCandidateEvaluation {
-            candidate_index,
-            entry_family: entry_family(params.entries.as_slice()),
-            grid_family: grid_family(params.construction),
-            exit_family: exit_family(
-                params
-                    .exits
-                    .first()
-                    .copied()
-                    .unwrap_or(GridExitFamily::Ladder),
-            ),
-            params: params.clone(),
-            result,
-        });
-    }
-    let start_ts = window.first().expect("validated non-empty window").ts;
-    let end_ts = window.last().expect("validated non-empty window").ts;
-    Ok(RandomizedResearchReport {
-        kind: "randomized_alternative_grid_research".into(),
-        metadata: RandomizedResearchWindow {
-            symbol: symbol.to_string(),
-            interval_minutes: RANDOMIZED_RESEARCH_INTERVAL_MINUTES,
-            candle_count: window.len(),
-            expected_candle_count: RANDOMIZED_RESEARCH_CANDLES,
-            start_ts,
-            end_ts,
-            seed: config.seed,
-            requested_candidates: config.candidate_count,
-            unique_candidates: evaluations.len(),
-            capital: config.capital,
-            allocation: config.allocation,
-            slippage_bps: config.slippage_bps,
-            commission: config.commission,
-            fees_included: true,
-            next_candle_execution: true,
-            shared_order_engine: true,
-            completed_candles_only: true,
-            candle_data_hash: candle_data_hash(&window),
-            bounds,
-            sampling_mode: "factorial_randomized_all_dimensions".into(),
-        },
-        exit_rankings: rank_exit_families(&evaluations),
-        evaluations,
-    })
 }
 
 /// Exit-only factorial research. Entry, grid construction, activation, and
@@ -405,215 +272,6 @@ pub fn sample_randomized_exit_candidates(
         ));
     }
     Ok(result)
-}
-
-pub fn run_randomized_exit_research(
-    symbol: &str,
-    candles: &[Bar],
-    base: AlternativeGridParams,
-    config: RandomizedResearchConfig,
-    bounds: RandomizedResearchBounds,
-) -> Result<RandomizedResearchReport, String> {
-    let candidates = sample_randomized_exit_candidates(config, bounds, base)?;
-    let mut report = run_candidates(
-        symbol,
-        candles,
-        config,
-        bounds,
-        candidates,
-        "independent_exit_factorial",
-    )?;
-    report.kind = "randomized_exit_family_research".into();
-    Ok(report)
-}
-
-fn run_candidates(
-    symbol: &str,
-    candles: &[Bar],
-    config: RandomizedResearchConfig,
-    bounds: RandomizedResearchBounds,
-    candidates: Vec<AlternativeGridParams>,
-    sampling_mode: &str,
-) -> Result<RandomizedResearchReport, String> {
-    let config = config.validate()?;
-    let bounds = bounds.validate()?;
-    let window = exact_trailing_five_day_35m(candles)?;
-    if window.len() != RANDOMIZED_RESEARCH_CANDLES {
-        return Err(format!(
-            "research requires exactly {RANDOMIZED_RESEARCH_CANDLES} candles"
-        ));
-    }
-    let mut evaluations = Vec::with_capacity(candidates.len());
-    for (candidate_index, params) in candidates.into_iter().enumerate() {
-        let result = run_alternative_grid_backtest(
-            symbol,
-            RANDOMIZED_RESEARCH_INTERVAL_MINUTES,
-            &window,
-            params.clone(),
-            config.capital,
-            config.allocation,
-            config.slippage_bps,
-            config.commission,
-        )?;
-        evaluations.push(RandomizedCandidateEvaluation {
-            candidate_index,
-            entry_family: entry_family(params.entries.as_slice()),
-            grid_family: grid_family(params.construction),
-            exit_family: exit_family(
-                params
-                    .exits
-                    .first()
-                    .copied()
-                    .unwrap_or(GridExitFamily::Ladder),
-            ),
-            params,
-            result,
-        });
-    }
-    Ok(RandomizedResearchReport {
-        kind: "randomized_strategy_research".into(),
-        metadata: RandomizedResearchWindow {
-            symbol: symbol.into(),
-            interval_minutes: 30,
-            candle_count: window.len(),
-            expected_candle_count: RANDOMIZED_RESEARCH_CANDLES,
-            start_ts: window[0].ts,
-            end_ts: window[window.len() - 1].ts,
-            seed: config.seed,
-            requested_candidates: config.candidate_count,
-            unique_candidates: evaluations.len(),
-            capital: config.capital,
-            allocation: config.allocation,
-            slippage_bps: config.slippage_bps,
-            commission: config.commission,
-            fees_included: true,
-            next_candle_execution: true,
-            shared_order_engine: true,
-            completed_candles_only: true,
-            candle_data_hash: candle_data_hash(&window),
-            bounds,
-            sampling_mode: sampling_mode.into(),
-        },
-        exit_rankings: rank_exit_families(&evaluations),
-        evaluations,
-    })
-}
-
-pub fn rank_exit_families(evaluations: &[RandomizedCandidateEvaluation]) -> Vec<ExitFamilyRanking> {
-    let mut grouped: std::collections::BTreeMap<String, Vec<&RandomizedCandidateEvaluation>> =
-        std::collections::BTreeMap::new();
-    for evaluation in evaluations {
-        grouped
-            .entry(evaluation.exit_family.clone())
-            .or_default()
-            .push(evaluation);
-    }
-    let mut rankings: Vec<_> = grouped
-        .into_iter()
-        .filter_map(|(family, values)| {
-            let eligible: Vec<_> = values
-                .into_iter()
-                .filter(|evaluation| {
-                    evaluation.result.total_return_pct.is_finite()
-                        && evaluation.result.total_return_pct > 0.0
-                        && evaluation.result.max_drawdown.is_finite()
-                        && (0.0..crate::model::MAX_FULL_WINDOW_DRAWDOWN_PCT)
-                            .contains(&evaluation.result.max_drawdown)
-                })
-                .collect();
-            let eligible_count = eligible.len();
-            let best = eligible.into_iter().max_by(|left, right| {
-                left.result
-                    .total_return_pct
-                    .total_cmp(&right.result.total_return_pct)
-                    .then_with(|| {
-                        randomized_research_score(&left.result)
-                            .total_cmp(&randomized_research_score(&right.result))
-                    })
-                    .then_with(|| {
-                        left.result
-                            .profit_factor
-                            .total_cmp(&right.result.profit_factor)
-                    })
-                    .then_with(|| {
-                        right
-                            .result
-                            .max_drawdown
-                            .total_cmp(&left.result.max_drawdown)
-                    })
-            })?;
-            Some(ExitFamilyRanking {
-                rank: 0,
-                exit_family: family,
-                candidate_count: eligible_count,
-                best_candidate_index: best.candidate_index,
-                best_return_pct: best.result.total_return_pct,
-                best_profit_factor: best.result.profit_factor,
-                best_drawdown_pct: best.result.max_drawdown,
-            })
-        })
-        .collect();
-    rankings.sort_by(|left, right| {
-        right
-            .best_return_pct
-            .total_cmp(&left.best_return_pct)
-            .then_with(|| {
-                let left_score = evaluations
-                    .iter()
-                    .find(|evaluation| evaluation.candidate_index == left.best_candidate_index)
-                    .map(|evaluation| randomized_research_score(&evaluation.result))
-                    .unwrap_or(f64::NEG_INFINITY);
-                let right_score = evaluations
-                    .iter()
-                    .find(|evaluation| evaluation.candidate_index == right.best_candidate_index)
-                    .map(|evaluation| randomized_research_score(&evaluation.result))
-                    .unwrap_or(f64::NEG_INFINITY);
-                right_score.total_cmp(&left_score)
-            })
-    });
-    for (rank, item) in rankings.iter_mut().enumerate() {
-        item.rank = rank + 1;
-    }
-    rankings
-}
-
-/// Ranking-only confidence/risk score for already eligible results.
-fn randomized_research_score(result: &BacktestResult) -> f64 {
-    if !result.total_return_pct.is_finite()
-        || result.total_return_pct <= 0.0
-        || !result.max_drawdown.is_finite()
-        || !(0.0..crate::model::MAX_FULL_WINDOW_DRAWDOWN_PCT).contains(&result.max_drawdown)
-    {
-        return f64::NEG_INFINITY;
-    }
-    let campaigns = result.entry_campaign_count() as f64;
-    let confidence = (campaigns / 20.0).clamp(0.0, 1.0).sqrt();
-    let weak_evidence_penalty = ((20.0 - campaigns).max(0.0) / 20.0) * 2.0;
-    let drawdown_penalty = result.max_drawdown.max(0.0) * 0.75;
-    result.total_return_pct * confidence - drawdown_penalty - weak_evidence_penalty
-}
-
-/// Persist the complete report, including every candidate and its full trade
-/// ledger. Existing files are overwritten only at the explicit path supplied
-/// by the caller; the research example creates unique timestamped paths.
-pub fn persist_randomized_research_report(
-    path: &Path,
-    report: &RandomizedResearchReport,
-) -> Result<(), String> {
-    if report.metadata.candle_count != RANDOMIZED_RESEARCH_CANDLES
-        || report.metadata.unique_candidates != report.evaluations.len()
-    {
-        return Err("refusing to persist an incomplete randomized research report".into());
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("creating report directory failed: {error}"))?;
-    }
-    let bytes = serde_json::to_vec_pretty(report)
-        .map_err(|error| format!("serializing report failed: {error}"))?;
-    fs::write(path, bytes).map_err(|error| format!("writing report failed: {error}"))
 }
 
 fn sample_candidate(
@@ -944,99 +602,6 @@ fn sample_exit(
     }
 }
 
-fn entry_family(entries: &[AlternativeEntry]) -> String {
-    entries
-        .iter()
-        .map(|entry| match entry {
-            AlternativeEntry::EmaCross { .. } => "ema_cross",
-            AlternativeEntry::Breakout { .. } => "breakout",
-            AlternativeEntry::EmaSlope { .. } => "ema_slope",
-            AlternativeEntry::VolatilityExpansion { .. } => "volatility_expansion",
-            AlternativeEntry::CustomExpression { .. } => "custom_expression",
-            AlternativeEntry::RsiPullback { .. } => "rsi_pullback",
-            AlternativeEntry::BollingerReclaim { .. } => "bollinger_reclaim",
-            AlternativeEntry::KeltnerReclaim { .. } => "keltner_reclaim",
-            AlternativeEntry::SupertrendFlip { .. } => "supertrend_flip",
-            AlternativeEntry::AdxTrend { .. } => "adx_trend",
-            AlternativeEntry::MacdCross { .. } => "macd_cross",
-            AlternativeEntry::VwapReclaim { .. } => "vwap_reclaim",
-            AlternativeEntry::ObvBreakout { .. } => "obv_breakout",
-            AlternativeEntry::SfpSweep { .. } => "sfp_sweep",
-            AlternativeEntry::ChoppinessBreakout { .. } => "choppiness_breakout",
-            AlternativeEntry::IchimokuBreakout { .. } => "ichimoku_breakout",
-            AlternativeEntry::PivotReclaim { .. } => "pivot_reclaim",
-            AlternativeEntry::MfiReclaim { .. } => "mfi_reclaim",
-            AlternativeEntry::StochRsiPop { .. } => "stoch_rsi_pop",
-            AlternativeEntry::CciReclaim { .. } => "cci_reclaim",
-            AlternativeEntry::EfficiencyBreakout { .. } => "efficiency_breakout",
-        })
-        .collect::<Vec<_>>()
-        .join("+")
-}
-
-fn grid_family(grid: GridConstruction) -> String {
-    match grid {
-        GridConstruction::Percentage { .. } => "percentage",
-        GridConstruction::AtrSpaced { .. } => "atr_spaced",
-        GridConstruction::VolatilityAdaptive { .. } => "volatility_adaptive",
-    }
-    .into()
-}
-
-fn exit_family(exit: GridExitFamily) -> String {
-    match exit {
-        GridExitFamily::Ladder => "ladder",
-        GridExitFamily::CrossDownFull { .. } => "cross_down_full",
-        GridExitFamily::AtrTrailing { .. } => "atr_trailing",
-        GridExitFamily::TimedProfit { .. } => "timed_profit",
-        GridExitFamily::Ratchet {
-            mode: RatchetMode::Percentage,
-            cross_down_override: CrossDownOverride::None,
-            ..
-        } => "ratchet_percentage",
-        GridExitFamily::Ratchet {
-            mode: RatchetMode::Percentage,
-            ..
-        } => "ratchet_percentage_override",
-        GridExitFamily::Ratchet {
-            mode: RatchetMode::Atr,
-            cross_down_override: CrossDownOverride::None,
-            ..
-        } => "ratchet_atr",
-        GridExitFamily::Ratchet {
-            mode: RatchetMode::Atr,
-            ..
-        } => "ratchet_atr_override",
-        GridExitFamily::SmartBreakeven { .. } => "smart_breakeven",
-        GridExitFamily::SupertrendTrail { .. } => "supertrend_trail",
-        GridExitFamily::DonchianLowTrail { .. } => "donchian_low_trail",
-        GridExitFamily::RsiOverboughtExit { .. } => "rsi_overbought_exit",
-        GridExitFamily::BollingerUpperExit { .. } => "bollinger_upper_exit",
-        GridExitFamily::StagnationExit { .. } => "stagnation_exit",
-    }
-    .into()
-}
-
-fn candle_data_hash(candles: &[Bar]) -> String {
-    let mut hash = 0xcbf29ce484222325_u64;
-    for bar in candles {
-        for value in [
-            bar.ts as u64,
-            bar.open.to_bits(),
-            bar.high.to_bits(),
-            bar.low.to_bits(),
-            bar.close.to_bits(),
-            bar.volume.to_bits(),
-        ] {
-            for byte in value.to_le_bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-        }
-    }
-    format!("fnv1a64:{hash:016x}")
-}
-
 #[derive(Debug, Clone, Copy)]
 struct SplitMix64 {
     state: u64,
@@ -1071,6 +636,8 @@ impl SplitMix64 {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+    use crate::alternative_grid::run_alternative_grid_backtest;
+    use tr_core::Bar;
 
     #[test]
     fn randomized_research_uses_canonical_production_cadence() {
@@ -1272,46 +839,6 @@ mod tests {
     }
 
     #[test]
-    fn report_contains_exact_window_and_every_full_evaluation() {
-        let report = run_randomized_research(
-            "BTCUSDT",
-            &synthetic_five_days(),
-            test_config(99, 64),
-            RandomizedResearchBounds::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            report.metadata.candle_count,
-            RESEARCH_WINDOW_35M_CANDLE_COUNT
-        );
-        assert_eq!(
-            report.metadata.expected_candle_count,
-            RESEARCH_WINDOW_35M_CANDLE_COUNT
-        );
-        assert_eq!(report.metadata.unique_candidates, 64);
-        assert!(report.metadata.fees_included);
-        assert!(report.metadata.shared_order_engine);
-        assert!(
-            report
-                .evaluations
-                .iter()
-                .all(|evaluation| evaluation.result.interval == 30)
-        );
-        assert!(
-            report
-                .evaluations
-                .iter()
-                .any(|evaluation| !evaluation.result.trades.is_empty())
-        );
-        assert!(
-            report
-                .exit_rankings
-                .iter()
-                .any(|ranking| ranking.exit_family.starts_with("ratchet"))
-        );
-    }
-
-    #[test]
     fn independent_exit_research_keeps_entry_and_grid_fixed() {
         let base =
             sample_randomized_candidates(test_config(11, 1), RandomizedResearchBounds::default())
@@ -1402,30 +929,6 @@ mod tests {
             assert_eq!(left.exit_time, right.exit_time);
             assert_eq!(left.net_pnl.to_bits(), right.net_pnl.to_bits());
         }
-    }
-
-    #[test]
-    fn exit_research_samples_beyond_ordinal_seven_and_runs_with_35m_interval() {
-        #[allow(clippy::field_reassign_with_default)]
-        let mut config = RandomizedResearchConfig::default();
-        config.candidate_count = 16;
-        let bounds = RandomizedResearchBounds::default();
-        let source = synthetic_five_days();
-        let report = run_randomized_exit_research(
-            "BTCUSDT",
-            &source,
-            AlternativeGridParams::default(),
-            config,
-            bounds,
-        )
-        .unwrap();
-        assert_eq!(report.evaluations.len(), 16);
-        let distinct_exits: std::collections::BTreeSet<&str> = report
-            .evaluations
-            .iter()
-            .map(|eval| eval.exit_family.as_str())
-            .collect();
-        assert!(distinct_exits.len() >= 3);
     }
 
     #[test]

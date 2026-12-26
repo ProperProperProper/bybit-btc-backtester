@@ -2,10 +2,6 @@
 //! Resource and cooldown management for the BTC strategy runtime.
 
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-
-static QOS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CpuTopology {
@@ -14,36 +10,6 @@ pub struct CpuTopology {
     pub p_cores: usize,
     pub total_cores: usize,
     pub is_apple_silicon: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ThermalStatus {
-    Nominal,
-    Warm,
-    Hot,
-    Throttled,
-}
-
-impl ThermalStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ThermalStatus::Nominal => "Nominal (Cooling Active)",
-            ThermalStatus::Warm => "Warm (Yield Pacing)",
-            ThermalStatus::Hot => "Hot (Throttling Cooldown)",
-            ThermalStatus::Throttled => "Throttled (Thermal Trip)",
-        }
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct GovernorState {
-    pub topology: CpuTopology,
-    pub thermal_status: ThermalStatus,
-    pub cpu_speed_limit: Option<f64>,
-    pub qos_active: bool,
-    pub e_core_pinned: bool,
-    pub load_5m: f64,
-    pub status_text: String,
 }
 
 pub fn detect_cpu_topology() -> CpuTopology {
@@ -134,134 +100,20 @@ pub fn preferred_research_workers() -> usize {
     topology.e_cores.clamp(1, 2).min(reservable)
 }
 
-pub fn check_thermal_status() -> (ThermalStatus, Option<f64>) {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(output) = Command::new("/usr/bin/pmset")
-            .args(["-g", "therm"])
-            .output()
-        {
-            let s = String::from_utf8_lossy(&output.stdout).to_lowercase();
-            let mut speed_limit: Option<f64> = None;
-            for line in s.lines() {
-                if let Some(pos) = line.find("cpu_speed_limit")
-                    && let Some(eq) = line[pos..].find('=')
-                    && let Ok(val) = line[pos + eq + 1..].trim().parse::<f64>()
-                {
-                    speed_limit = Some(val);
-                }
-            }
-            if let Some(limit) = speed_limit
-                && limit < 80.0
-            {
-                return (ThermalStatus::Throttled, Some(limit));
-            }
-            if s.contains("warning")
-                || s.contains("thermal level: 2")
-                || s.contains("thermal level = 2")
-            {
-                return (ThermalStatus::Hot, speed_limit);
-            }
-            return (ThermalStatus::Nominal, speed_limit);
-        }
-    }
-    (ThermalStatus::Nominal, None)
-}
-
 /// Applies Darwin Background QoS to current thread, instructing macOS kernel
 /// to schedule execution strictly onto Efficiency (E-cores), keeping Performance (P-cores) cold.
 pub fn apply_cooling_qos() -> bool {
-    let applied = {
-        #[cfg(target_os = "macos")]
-        {
-            unsafe extern "C" {
-                fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-            }
-            // QOS_CLASS_BACKGROUND = 0x09; QOS_CLASS_UTILITY = 0x11
-            const QOS_CLASS_BACKGROUND: u32 = 0x09;
-            unsafe { pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0) == 0 }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
-    };
-    QOS_ACTIVE.store(applied, Ordering::Relaxed);
-    applied
-}
-
-pub fn get_governor_state() -> GovernorState {
-    let topology = detect_cpu_topology();
-    let (thermal_status, speed_limit) = check_thermal_status();
-    let load_5m = {
-        #[cfg(target_os = "macos")]
-        {
-            unsafe extern "C" {
-                fn getloadavg(loadavg: *mut f64, nelem: i32) -> i32;
-            }
-            let mut loads = [0.0f64; 3];
-            let ret = unsafe { getloadavg(loads.as_mut_ptr(), 3) };
-            if ret > 0 { loads[0] } else { 0.0 }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            0.0
-        }
-    };
-
-    let status_text = format!(
-        "{} ({} E-cores, {} P-cores) · {} · Load: {:.2}",
-        topology.chip_name,
-        topology.e_cores,
-        topology.p_cores,
-        thermal_status.as_str(),
-        load_5m
-    );
-
-    let qos_active = QOS_ACTIVE.load(Ordering::Relaxed);
-    build_governor_state(
-        topology,
-        thermal_status,
-        speed_limit,
-        load_5m,
-        status_text,
-        qos_active,
-    )
-}
-
-fn build_governor_state(
-    topology: CpuTopology,
-    thermal_status: ThermalStatus,
-    cpu_speed_limit: Option<f64>,
-    load_5m: f64,
-    status_text: String,
-    qos_active: bool,
-) -> GovernorState {
-    let e_core_pinned = qos_active && topology.e_cores > 0;
-    GovernorState {
-        topology,
-        thermal_status,
-        cpu_speed_limit,
-        qos_active,
-        e_core_pinned,
-        load_5m,
-        status_text,
+        const QOS_CLASS_BACKGROUND: u32 = 0x09;
+        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0) == 0 }
     }
-}
-
-/// Yields or sleeps briefly during intensive sweeps if the machine begins heating up.
-pub fn pace_for_cooling(thermal: ThermalStatus) {
-    match thermal {
-        ThermalStatus::Nominal => {
-            // Cooperative yield
-            std::thread::yield_now();
-        }
-        ThermalStatus::Warm => {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        ThermalStatus::Hot | ThermalStatus::Throttled => {
-            std::thread::sleep(Duration::from_millis(15));
-        }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
     }
 }
 
@@ -274,31 +126,5 @@ mod tests {
         let topology = detect_cpu_topology();
         assert!(topology.total_cores >= 1);
         assert!(topology.p_cores <= topology.total_cores.saturating_sub(topology.e_cores));
-    }
-
-    #[test]
-    fn governor_state_reflects_qos_activation() {
-        let topology = detect_cpu_topology();
-        let before = build_governor_state(
-            topology.clone(),
-            ThermalStatus::Nominal,
-            None,
-            0.0,
-            "ok".into(),
-            false,
-        );
-        assert!(!before.qos_active);
-        assert!(!before.e_core_pinned);
-
-        let after = build_governor_state(
-            topology,
-            ThermalStatus::Nominal,
-            None,
-            0.0,
-            "ok".into(),
-            true,
-        );
-        assert!(after.qos_active);
-        assert_eq!(after.e_core_pinned, after.topology.e_cores > 0);
     }
 }

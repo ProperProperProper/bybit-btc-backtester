@@ -90,38 +90,6 @@ pub enum MarketSessionPhase {
     PostSessionWindDown,
 }
 
-impl MarketSessionPhase {
-    pub fn badge_label(&self) -> &'static str {
-        match self {
-            Self::IdleOffSession => "🌙 IDLE (OFF-SESSION)",
-            Self::WakingPreSession => "🌅 WAKING UP (PRE-SESSION)",
-            Self::OpenSessionActive => "⚡ OPEN SESSION (ACTIVE)",
-            Self::PostSessionWindDown => "🌆 POST-SESSION (WIND-DOWN)",
-        }
-    }
-
-    pub fn description(&self) -> &'static str {
-        match self {
-            Self::IdleOffSession => "Off-session idle state.",
-            Self::WakingPreSession => {
-                "Pre-session warm-up: ingesting quotes and calculating risk state."
-            }
-            Self::OpenSessionActive => {
-                "Bybit BTCUSDT linear perpetual session active (11x isolated paper mode; fixed 35m candles)."
-            }
-            Self::PostSessionWindDown => "Post-session wind-down state.",
-        }
-    }
-
-    pub fn is_active_trading(&self) -> bool {
-        matches!(self, Self::OpenSessionActive)
-    }
-
-    pub fn is_idle(&self) -> bool {
-        matches!(self, Self::IdleOffSession)
-    }
-}
-
 fn default_stop_loss() -> f64 {
     0.1324
 }
@@ -265,30 +233,6 @@ impl Default for StrategyParams {
 impl StrategyParams {}
 
 impl StrategyParams {
-    /// Strict execution-boundary validation. Unlike `validated_for_entry`, this
-    /// never repairs or clamps data: persisted/API state must already be a
-    /// member of the typed search space before it can reach a paper runner.
-    pub fn validate_for_execution(&self) -> Result<(), String> {
-        let floats = [
-            ("stop_loss_pct", self.stop_loss_pct),
-            ("take_profit_pct", self.take_profit_pct),
-            ("trailing_activation_pct", self.trailing_activation_pct),
-            ("trailing_stop_pct", self.trailing_stop_pct),
-            ("min_rel_volume", self.min_rel_volume),
-            ("volume_multiplier", self.volume_multiplier),
-        ];
-        for (name, value) in floats {
-            if !value.is_finite() {
-                return Err(format!("{name} is not finite"));
-            }
-        }
-        let normalized = self.validated_for_entry();
-        if normalized != *self {
-            return Err("strategy parameters are outside the typed execution bounds".into());
-        }
-        Ok(())
-    }
-
     /// Clamp persisted or generated parameters to the one supported search space.
     /// This is deliberately shared by optimizer and signal evaluation callers.
     pub fn validated_for_entry(&self) -> Self {
@@ -342,26 +286,6 @@ mod tests {
     fn funding_cashflow_has_exchange_sign_parity() {
         assert!((funding_cashflow(10_000.0, 0.001) + 10.0).abs() < f64::EPSILON);
         assert!((funding_cashflow(10_000.0, -0.001) - 10.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn execution_validation_rejects_nonfinite_and_out_of_bounds_persisted_params() {
-        let nonfinite = StrategyParams {
-            take_profit_pct: f64::NAN,
-            ..StrategyParams::default()
-        };
-        assert!(nonfinite.validate_for_execution().is_err());
-
-        let out_of_bounds = StrategyParams {
-            entry_ema_fast: 1,
-            ..StrategyParams::default()
-        };
-        assert!(out_of_bounds.validate_for_execution().is_err());
-    }
-
-    #[test]
-    fn default_typed_params_are_execution_valid() {
-        assert!(StrategyParams::default().validate_for_execution().is_ok());
     }
 
     #[test]
@@ -673,11 +597,6 @@ impl BacktestResult {
         campaigns.len()
     }
 
-    /// Number of persisted execution fills.
-    pub fn exit_fill_count(&self) -> usize {
-        self.trades.len()
-    }
-
     /// Campaign-level performance. All fills sharing an entry timestamp and
     /// entry price belong to one position campaign, even when the exit is
     /// split into multiple fills.
@@ -768,7 +687,6 @@ mod backtest_result_tests {
         assert_eq!(campaigns, 1);
         assert_eq!(win_rate, 100.0);
         assert!(pf > 1.0);
-        assert_eq!(result.exit_fill_count(), 2);
     }
 }
 

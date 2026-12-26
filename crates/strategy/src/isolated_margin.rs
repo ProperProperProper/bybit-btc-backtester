@@ -35,37 +35,8 @@ pub struct IsolatedPosition {
     pub risk_tier: RiskTier,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct AccountInputs {
-    /// Wallet balance before this position's supplied fees/funding.
-    pub wallet_balance: f64,
-    pub realized_pnl: f64,
-    pub entry_fee: f64,
-    pub funding_paid: f64,
-    pub funding_received: f64,
-    /// Taker fee used for the estimated close fee in liquidation formulas.
-    pub taker_fee_rate: f64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct IsolatedMarginSnapshot {
-    pub position_value: f64,
-    pub unrealized_pnl: f64,
-    pub wallet_balance_after_costs: f64,
-    pub equity: f64,
-    pub initial_margin: f64,
-    pub isolated_margin: f64,
-    pub maintenance_margin: f64,
-    pub estimated_close_fee: f64,
-    pub available_balance: f64,
-    pub bankruptcy_price: f64,
-    pub liquidation_price: f64,
-    pub liquidation_triggered: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountingError {
-    NonFiniteInput,
     NonPositiveQuantity,
     NonPositivePrice,
     NonPositiveLeverage,
@@ -108,115 +79,6 @@ impl IsolatedPosition {
             return Err(AccountingError::InvalidRiskTier);
         }
         Ok(())
-    }
-}
-
-impl AccountInputs {
-    fn validate(&self) -> Result<(), AccountingError> {
-        if !self.wallet_balance.is_finite()
-            || !self.realized_pnl.is_finite()
-            || !self.entry_fee.is_finite()
-            || !self.funding_paid.is_finite()
-            || !self.funding_received.is_finite()
-        {
-            return Err(AccountingError::NonFiniteInput);
-        }
-        if !non_negative(self.entry_fee)
-            || !non_negative(self.funding_paid)
-            || !non_negative(self.funding_received)
-        {
-            return Err(AccountingError::InvalidFeeRate);
-        }
-        if !non_negative(self.taker_fee_rate) || self.taker_fee_rate >= 1.0 {
-            return Err(AccountingError::InvalidFeeRate);
-        }
-        Ok(())
-    }
-}
-
-pub fn calculate(
-    position: IsolatedPosition,
-    account: AccountInputs,
-) -> Result<IsolatedMarginSnapshot, AccountingError> {
-    position.validate()?;
-    account.validate()?;
-    let q = position.quantity;
-    let entry = position.entry_price;
-    let mark = position.mark_price;
-    let notional = q * mark;
-    let unrealized = match position.side {
-        PositionSide::Long => q * (mark - entry),
-        PositionSide::Short => q * (entry - mark),
-    };
-    // Bybit isolated IM remains entry-price based under the current model.
-    let initial_margin = q * entry / position.leverage;
-    let maintenance_margin = notional * position.risk_tier.maintenance_margin_rate
-        - position.risk_tier.maintenance_margin_deduction;
-    if maintenance_margin < 0.0 {
-        return Err(AccountingError::InvalidRiskTier);
-    }
-    let wallet =
-        account.wallet_balance + account.realized_pnl - account.entry_fee - account.funding_paid
-            + account.funding_received;
-    let equity = wallet + unrealized;
-    let isolated_margin = initial_margin + position.extra_margin;
-    let available = wallet - isolated_margin;
-    let bankruptcy = bankruptcy_price(position, account.taker_fee_rate)?;
-    let liquidation = liquidation_price(position, account.taker_fee_rate)?;
-    // A forced close is executed at the liquidation estimate, not at the
-    // bankruptcy price.  Using bankruptcy here understated the close cost for
-    // both sides and made the margin snapshot disagree with the liquidation
-    // formula used by the replay.
-    let close_fee = liquidation * q * account.taker_fee_rate;
-    let result = IsolatedMarginSnapshot {
-        position_value: notional,
-        unrealized_pnl: unrealized,
-        wallet_balance_after_costs: wallet,
-        equity,
-        initial_margin,
-        isolated_margin,
-        maintenance_margin,
-        estimated_close_fee: close_fee,
-        available_balance: available,
-        bankruptcy_price: bankruptcy,
-        liquidation_price: liquidation,
-        liquidation_triggered: match position.side {
-            PositionSide::Long => mark <= liquidation,
-            PositionSide::Short => mark >= liquidation,
-        },
-    };
-    if [
-        result.position_value,
-        result.equity,
-        result.initial_margin,
-        result.maintenance_margin,
-        result.bankruptcy_price,
-        result.liquidation_price,
-    ]
-    .iter()
-    .all(|v| v.is_finite())
-    {
-        Ok(result)
-    } else {
-        Err(AccountingError::InvalidResult)
-    }
-}
-
-pub fn bankruptcy_price(
-    position: IsolatedPosition,
-    _taker_fee_rate: f64,
-) -> Result<f64, AccountingError> {
-    position.validate()?;
-    let collateral =
-        position.quantity * position.entry_price / position.leverage + position.extra_margin;
-    let price = match position.side {
-        PositionSide::Long => position.entry_price - collateral / position.quantity,
-        PositionSide::Short => position.entry_price + collateral / position.quantity,
-    };
-    match position.side {
-        PositionSide::Long if price.is_finite() => Ok(price.max(0.0)),
-        PositionSide::Short if positive(price) => Ok(price),
-        _ => Err(AccountingError::InvalidResult),
     }
 }
 
@@ -272,69 +134,33 @@ mod tests {
             },
         }
     }
-    fn account() -> AccountInputs {
-        AccountInputs {
-            wallet_balance: 1_000.0,
-            realized_pnl: 0.0,
-            entry_fee: 1.0,
-            funding_paid: 2.0,
-            funding_received: 0.0,
-            taker_fee_rate: 0.00055,
-        }
-    }
     #[test]
-    fn long_and_short_pnl_use_mark_price() {
-        assert_eq!(
-            calculate(position(PositionSide::Long, 10_100.0), account())
-                .unwrap()
-                .unrealized_pnl,
-            100.0
-        );
-        assert_eq!(
-            calculate(position(PositionSide::Short, 9_900.0), account())
-                .unwrap()
-                .unrealized_pnl,
-            100.0
-        );
-    }
-    #[test]
-    fn margin_and_balance_are_deterministic() {
-        let s = calculate(position(PositionSide::Long, 10_000.0), account()).unwrap();
-        assert_eq!(s.initial_margin, 1_000.0);
-        assert_eq!(s.maintenance_margin, 50.0);
-        assert_eq!(s.wallet_balance_after_costs, 997.0);
-        assert_eq!(s.available_balance, -3.0);
-    }
-    #[test]
-    fn liquidation_and_bankruptcy_formulas_are_explicit() {
+    fn liquidation_formulas_are_explicit() {
         let p = position(PositionSide::Long, 10_000.0);
-        let s = calculate(p, account()).unwrap();
-        assert!(s.liquidation_price > s.bankruptcy_price);
-        assert!((s.bankruptcy_price - 9_000.0).abs() < 1e-9);
+        let lp = liquidation_price(p, 0.00055).unwrap();
         // Bybit Long LP = (10000 - 1000) / (1 - 0.005 - 0.00055)
         let expected_long_lp = 9_000.0 / (1.0 - 0.005 - 0.00055);
-        assert!((s.liquidation_price - expected_long_lp).abs() < 1e-9);
+        assert!((lp - expected_long_lp).abs() < 1e-9);
 
         let mut p_short = position(PositionSide::Short, 10_000.0);
         p_short.extra_margin = 100.0;
-        let s_short = calculate(p_short, account()).unwrap();
+        let lp_short = liquidation_price(p_short, 0.00055).unwrap();
         // Bybit Short LP = (10000 + 1000 + 100) / (1 + 0.005 + 0.00055)
         let expected_short_lp = 11_100.0 / (1.0 + 0.005 + 0.00055);
-        assert!((s_short.liquidation_price - expected_short_lp).abs() < 1e-9);
-        assert!((s.estimated_close_fee - s.liquidation_price * p.quantity * 0.00055).abs() < 1e-9);
+        assert!((lp_short - expected_short_lp).abs() < 1e-9);
     }
     #[test]
     fn invalid_inputs_fail_closed() {
         let mut p = position(PositionSide::Long, 10_000.0);
         p.mark_price = f64::NAN;
         assert_eq!(
-            calculate(p, account()),
+            liquidation_price(p, 0.00055),
             Err(AccountingError::NonPositivePrice)
         );
         let mut p = position(PositionSide::Long, 10_000.0);
         p.risk_tier.risk_limit = 1.0;
         assert_eq!(
-            calculate(p, account()),
+            liquidation_price(p, 0.00055),
             Err(AccountingError::InvalidRiskTier)
         );
     }

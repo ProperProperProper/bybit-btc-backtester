@@ -203,13 +203,6 @@ pub fn replay(
     })
 }
 
-pub fn event_hash(events: &[AlternativeGridEvent]) -> String {
-    hash(events)
-}
-pub fn final_state_hash(state: &FinalState) -> String {
-    hash(state)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,8 +243,6 @@ mod tests {
         let z = replay("BTCUSDT", &b, a.spec, 1000.0, 0.95, 2.0, 0.0006, r).unwrap();
         assert_eq!(a.event_hash, z.event_hash);
         assert_eq!(a.final_state_hash, z.final_state_hash);
-        assert_eq!(a.event_hash, event_hash(&a.events));
-        assert_eq!(a.final_state_hash, final_state_hash(&a.final_state));
     }
 
     #[test]
