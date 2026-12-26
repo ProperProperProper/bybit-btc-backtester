@@ -55,7 +55,7 @@ pub fn hypothesis_exit_distances(
     params: &StrategyParams,
 ) -> Option<(f64, f64)> {
     let (stop, target) = atr_exit_distances(entry_price, bars)?;
-    use crate::hypotheses::ExitModel::*;
+    use crate::model::ExitModel::*;
     Some(match params.exit_model {
         FixedBracket => (params.stop_loss_pct, params.take_profit_pct),
         AtrBracket => (stop, target),
@@ -435,7 +435,7 @@ pub fn hypothesis_entry_direction(
     p: &StrategyParams,
     direction: TradeDirection,
 ) -> bool {
-    use crate::hypotheses::EntryFamily::*;
+    use crate::model::EntryFamily::*;
     if i >= candles.len()
         || p.donchian_lookback == 0
         || p.entry_ema_fast == 0
@@ -511,7 +511,7 @@ pub fn hypothesis_router_entry_direction(
     candles: &[Bar],
     i: usize,
     p: &StrategyParams,
-    families: &[crate::hypotheses::EntryFamily],
+    families: &[crate::model::EntryFamily],
     direction: TradeDirection,
 ) -> bool {
     families.iter().copied().any(|entry_family| {
@@ -530,8 +530,8 @@ pub fn hypothesis_entry_router_direction(
     i: usize,
     base: &StrategyParams,
     direction: TradeDirection,
-) -> Option<crate::hypotheses::EntryFamily> {
-    crate::hypotheses::FIVE_ENTRY_ROUTER_FAMILIES
+) -> Option<crate::model::EntryFamily> {
+    crate::model::FIVE_ENTRY_ROUTER_FAMILIES
         .into_iter()
         .find(|family| {
             let mut params = base.clone();
@@ -675,10 +675,10 @@ mod tests {
 
     #[test]
     fn five_entry_router_is_bounded_and_deterministic() {
-        assert_eq!(crate::hypotheses::FIVE_ENTRY_ROUTER_FAMILIES.len(), 5);
+        assert_eq!(crate::model::FIVE_ENTRY_ROUTER_FAMILIES.len(), 5);
         assert!(
-            !crate::hypotheses::FIVE_ENTRY_ROUTER_FAMILIES
-                .contains(&crate::hypotheses::EntryFamily::EmaVolume)
+            !crate::model::FIVE_ENTRY_ROUTER_FAMILIES
+                .contains(&crate::model::EntryFamily::EmaVolume)
         );
 
         let bars: Vec<Bar> = (0..140)
@@ -698,7 +698,7 @@ mod tests {
         let first = hypothesis_entry_router_direction(&bars, 100, &params, TradeDirection::Long);
         let second = hypothesis_entry_router_direction(&bars, 100, &params, TradeDirection::Long);
         assert_eq!(first, second);
-        assert_eq!(first, Some(crate::hypotheses::EntryFamily::EmaMomentum));
+        assert_eq!(first, Some(crate::model::EntryFamily::EmaMomentum));
     }
 
     #[test]
@@ -756,7 +756,7 @@ mod tests {
         };
         let selected =
             hypothesis_entry_router_direction(&bars, 100, &params, TradeDirection::Short);
-        assert_eq!(selected, Some(crate::hypotheses::EntryFamily::EmaMomentum));
+        assert_eq!(selected, Some(crate::model::EntryFamily::EmaMomentum));
         let before = hypothesis_entry_router_direction(&bars, 100, &params, TradeDirection::Short);
         bars[101].close = 1_000_000.0;
         assert_eq!(
@@ -782,7 +782,7 @@ mod tests {
             .collect();
         let short_params = StrategyParams {
             direction: TradeDirection::Short,
-            entry_family: crate::hypotheses::EntryFamily::Donchian,
+            entry_family: crate::model::EntryFamily::Donchian,
             entry_ema_fast: 8,
             entry_ema_slow: 20,
             ..StrategyParams::default()
@@ -800,7 +800,7 @@ mod tests {
     #[test]
     fn zero_and_low_volume_or_flat_candles_do_not_trigger_buys() {
         let params = StrategyParams {
-            entry_family: crate::hypotheses::EntryFamily::DonchianVolume,
+            entry_family: crate::model::EntryFamily::DonchianVolume,
             ..StrategyParams::default()
         };
         let mut bars: Vec<Bar> = (0..100)
@@ -1071,7 +1071,7 @@ mod tests {
 
         let short_params = StrategyParams {
             direction: TradeDirection::Short,
-            entry_family: crate::hypotheses::EntryFamily::VolatilityVolume,
+            entry_family: crate::model::EntryFamily::VolatilityVolume,
             donchian_lookback: 10,
             entry_ema_fast: 5,
             entry_ema_slow: 12,
@@ -1137,7 +1137,7 @@ mod tests {
 
         let long_params = StrategyParams {
             direction: TradeDirection::Long,
-            entry_family: crate::hypotheses::EntryFamily::VolatilityVolume,
+            entry_family: crate::model::EntryFamily::VolatilityVolume,
             donchian_lookback: 10,
             entry_ema_fast: 5,
             entry_ema_slow: 12,

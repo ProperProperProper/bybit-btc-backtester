@@ -287,7 +287,7 @@ pub fn exact_trailing_five_day_35m_from_5m(bars_5m: &[Bar]) -> Result<Vec<Bar>, 
     // Resolve completed 35m candles across the supplied 5m slice before
     // trimming to the trailing 2,056 completed 35m candles so a leading partial
     // bucket or trailing forming bucket does not shrink the window to 2,055.
-    let completed_35m = crate::optimizer::aggregate_bars(bars_5m, 30);
+    let completed_35m = aggregate_bars(bars_5m, 30);
     let required = crate::canonical::WARMUP_THIRTY_FIVE_MINUTE_BARS
         + crate::canonical::CAMPAIGN_THIRTY_FIVE_MINUTE_BARS;
     if completed_35m.len() < required {
@@ -630,12 +630,92 @@ pub fn run_ema_grid_backtest(
         },
         max_drawdown,
         total_trades: trades.len(),
-        sharpe: crate::backtest::sharpe_from_returns(&crate::backtest::campaign_returns(&trades)),
+        sharpe: sharpe_from_returns(&campaign_returns(&trades)),
         ending_equity,
         funding_pnl: 0.0,
         opportunity_count: 0,
         trades,
     })
+}
+
+fn aggregate_bars(bars_5m: &[Bar], interval_minutes: usize) -> Vec<Bar> {
+    if bars_5m.is_empty() {
+        return Vec::new();
+    }
+    if interval_minutes <= 1 {
+        return bars_5m.to_vec();
+    }
+    let interval_sec = (interval_minutes as i64) * 60;
+    let mut aggregated = Vec::new();
+    let mut current_bucket: Option<i64> = None;
+    let mut o = 0.0;
+    let mut h = f64::NEG_INFINITY;
+    let mut l = f64::INFINITY;
+    let mut c = 0.0;
+    let mut v = 0.0;
+    for bar in bars_5m {
+        let bucket = bar.ts - (bar.ts % interval_sec);
+        match current_bucket {
+            Some(b) if b == bucket => {
+                h = h.max(bar.high);
+                l = l.min(bar.low);
+                c = bar.close;
+                v += bar.volume;
+            }
+            Some(b) => {
+                aggregated.push(Bar { ts: b, open: o, high: h, low: l, close: c, volume: v });
+                current_bucket = Some(bucket);
+                o = bar.open;
+                h = bar.high;
+                l = bar.low;
+                c = bar.close;
+                v = bar.volume;
+            }
+            None => {
+                current_bucket = Some(bucket);
+                o = bar.open;
+                h = bar.high;
+                l = bar.low;
+                c = bar.close;
+                v = bar.volume;
+            }
+        }
+    }
+    if let Some(b) = current_bucket {
+        aggregated.push(Bar { ts: b, open: o, high: h, low: l, close: c, volume: v });
+    }
+    aggregated
+}
+
+fn campaign_returns(trades: &[Trade]) -> Vec<f64> {
+    let mut grouped: Vec<((String, u64), f64)> = Vec::new();
+    for trade in trades.iter().filter(|trade| trade.reason != "END_OF_DATA") {
+        let key = (trade.entry_time.clone(), trade.entry_price.to_bits());
+        if let Some((_, sum)) = grouped.iter_mut().find(|(k, _)| *k == key) {
+            *sum += trade.return_pct;
+        } else {
+            grouped.push((key, trade.return_pct));
+        }
+    }
+    grouped.into_iter().map(|(_, value)| value).collect()
+}
+
+fn sharpe_from_returns(returns: &[f64]) -> f64 {
+    if returns.is_empty() {
+        return 0.0;
+    }
+    let mean_ret = returns.iter().sum::<f64>() / returns.len() as f64;
+    let var = if returns.len() > 1 {
+        returns.iter().map(|r| (r - mean_ret).powi(2)).sum::<f64>() / (returns.len() - 1) as f64
+    } else {
+        0.0
+    };
+    let std_dev = var.sqrt();
+    if std_dev > 0.0 {
+        (mean_ret / std_dev) * (252.0_f64).sqrt()
+    } else {
+        0.0
+    }
 }
 
 fn grid_tranche_qty(

@@ -12,7 +12,7 @@ use crate::ema_grid_optimizer::{
     RESEARCH_WINDOW_35M_CANDLE_COUNT, exact_trailing_five_day_for_interval,
     research_window_candle_count_for_interval,
 };
-use crate::equation::MarketRegime;
+use crate::model::MarketRegime;
 use crate::model::BacktestResult;
 use crate::randomized_research::{
     RandomizedResearchBounds, RandomizedResearchConfig, sample_randomized_candidates,
@@ -881,11 +881,19 @@ fn template_params(
 
 #[cfg(test)]
 fn registered_hypothesis_templates() -> Vec<(String, AlternativeGridParams)> {
-    use crate::hypotheses::{EntryFamily, ExitModel, registered_hypotheses};
-    registered_hypotheses()
+    use crate::model::{EntryFamily, ExitModel};
+    let hypotheses = [
+        ("donchian_fixed", EntryFamily::Donchian, ExitModel::FixedBracket),
+        ("ema_momentum_bracket", EntryFamily::EmaMomentum, ExitModel::AtrBracket),
+        ("volatility_volume_bracket", EntryFamily::VolatilityVolume, ExitModel::AtrBracket),
+        ("donchian_ema_atr", EntryFamily::DonchianEma, ExitModel::AtrBracket),
+        ("donchian_volume_bracket", EntryFamily::DonchianVolume, ExitModel::AtrBracket),
+        ("ema_volume_fixed", EntryFamily::EmaVolume, ExitModel::FixedBracket),
+    ];
+    hypotheses
         .iter()
-        .map(|hypothesis| {
-            let entries = match hypothesis.entry {
+        .map(|&(id, entry, exit)| {
+            let entries = match entry {
                 EntryFamily::Donchian => vec![AlternativeEntry::Breakout {
                     lookback: 45,
                     buffer_pct: 0.0,
@@ -931,7 +939,7 @@ fn registered_hypothesis_templates() -> Vec<(String, AlternativeGridParams)> {
                     },
                 ],
             };
-            let exit = match hypothesis.exit {
+            let exit = match exit {
                 ExitModel::FixedBracket => crate::alternative_grid::GridExitFamily::Ladder,
                 ExitModel::AtrBracket => crate::alternative_grid::GridExitFamily::AtrTrailing {
                     atr_period: 14,
@@ -939,7 +947,7 @@ fn registered_hypothesis_templates() -> Vec<(String, AlternativeGridParams)> {
                 },
             };
             (
-                format!("registered:{}", hypothesis.id),
+                format!("registered:{id}"),
                 template_params(entries, exit),
             )
         })
@@ -1966,22 +1974,11 @@ fn parse_trade_timestamp(raw: &str) -> Option<i64> {
 /// Returns `(bar_regimes, observed_regimes_count)` where `Unknown` regimes are
 /// excluded from both the map and the observed-regime count.
 fn compute_window_bar_regimes(
-    candles: &[Bar],
-    score_start: usize,
-    score_end: usize,
+    _candles: &[Bar],
+    _score_start: usize,
+    _score_end: usize,
 ) -> (HashMap<i64, MarketRegime>, usize) {
-    let end = score_end.min(candles.len());
-    let mut bar_regimes = HashMap::new();
-    let mut observed_regimes = HashSet::new();
-    for candle in candles.iter().take(end).skip(score_start) {
-        if let Some(features) = None::<crate::equation::MarketFeatures>
-            && features.regime != MarketRegime::Unknown
-        {
-            bar_regimes.insert(candle.ts, features.regime);
-            observed_regimes.insert(features.regime);
-        }
-    }
-    (bar_regimes, observed_regimes.len())
+    (HashMap::new(), 0)
 }
 
 /// Score how broadly a candidate's entry campaigns span the observed JEPA
@@ -2534,9 +2531,9 @@ fn risk_refinements_with_config_root(
             // zero-trade, low-PF, and liquidated offspring to be surfaced as
             // finalists even though the canonical promotion gate rejected
             // them later.
-            let selected = crate::optimizer::is_promotion_eligible(&result)
+            let selected = crate::model::is_promotion_eligible(&result)
                 && result.max_drawdown < parent.result.max_drawdown
-                && crate::optimizer::is_promotion_eligible(&robustness_result);
+                && crate::model::is_promotion_eligible(&robustness_result);
             let parents = vec![parent.candidate_id.clone()];
             let id = format!(
                 "{}:risk-refine-{}-{}",
@@ -2742,7 +2739,6 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::staged_backtester::STAGED_REQUIRED_CANDLE_COUNT;
 
     fn synthetic_five_days() -> Vec<Bar> {
         (0..RESEARCH_WINDOW_35M_CANDLE_COUNT)
@@ -2831,7 +2827,7 @@ mod tests {
         assert_eq!(report.stages.len(), 3);
         assert!(report.stages.iter().all(|stage| {
             stage.score_start == STAGED_RESEARCH_WARMUP_START
-                && stage.score_end == STAGED_REQUIRED_CANDLE_COUNT
+                && stage.score_end == RESEARCH_WINDOW_35M_CANDLE_COUNT
         }));
         assert!(report.stages.iter().all(|stage| {
             stage.finalist_ids.len() <= test_config().finalists_per_stage
@@ -3005,30 +3001,6 @@ mod tests {
                 [weak.candidate_id.clone()]
             );
         }
-    }
-
-    #[test]
-    fn coverage_counts_distinct_tested_parent_pairs_and_excludes_carryover() {
-        let mut report = run_staged_research(
-            "BTCUSDT",
-            &synthetic_five_days(),
-            test_config(),
-            RandomizedResearchBounds::default(),
-        )
-        .unwrap();
-        let mut telemetry = crate::staged_telemetry::StagedResearchTelemetry::default();
-        telemetry.complete(&report);
-        assert_eq!(telemetry.finalist_pair_coverage, Some((4, 4)));
-        let combinations = &mut report.stages[2].candidates;
-        let pair = combinations
-            .iter()
-            .find(|c| c.parent_candidate_ids.len() == 2)
-            .unwrap()
-            .clone();
-        combinations.clear();
-        combinations.extend([pair.clone(), pair]);
-        telemetry.complete(&report);
-        assert_eq!(telemetry.finalist_pair_coverage, Some((1, 4)));
     }
 
     #[test]
@@ -3222,7 +3194,7 @@ mod tests {
         let mut result = report.stages[2].candidates[0].result.clone();
         result.total_return_pct = 54.81;
         result.max_drawdown = 20.0;
-        assert!(!crate::staged_backtester::staged_result_is_quantitatively_eligible(&result));
+        assert!(!crate::model::is_promotion_eligible(&result));
     }
 
     #[test]
@@ -3375,7 +3347,7 @@ mod tests {
         let mut gate_result = stage.candidates[0].result.clone();
         gate_result.total_return_pct = 54.81;
         gate_result.max_drawdown = 20.0;
-        assert!(!crate::staged_backtester::staged_result_is_quantitatively_eligible(&gate_result));
+        assert!(!crate::model::is_promotion_eligible(&gate_result));
 
         let _ = fs::remove_dir_all(&absent_dir);
         let _ = fs::remove_dir_all(&present_dir);

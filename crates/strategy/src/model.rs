@@ -1,5 +1,49 @@
-use crate::optimizer::STRATEGY_INTERVALS;
 use serde::{Deserialize, Serialize};
+
+/// The single BTCUSDT research/live timeframe, aggregated from canonical
+/// 5-minute candles.
+pub const STRATEGY_INTERVALS: [usize; 1] = [30];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum MarketRegime {
+    Trend,
+    Range,
+    Volatile,
+    Expansion,
+    Compression,
+    Chop,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryFamily {
+    Donchian,
+    EmaMomentum,
+    VolatilityVolume,
+    #[default]
+    DonchianEma,
+    DonchianVolume,
+    EmaVolume,
+}
+
+/// The production router's five complementary canonical entry families.
+pub const FIVE_ENTRY_ROUTER_FAMILIES: [EntryFamily; 5] = [
+    EntryFamily::Donchian,
+    EntryFamily::EmaMomentum,
+    EntryFamily::VolatilityVolume,
+    EntryFamily::DonchianEma,
+    EntryFamily::DonchianVolume,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitModel {
+    FixedBracket,
+    #[default]
+    AtrBracket,
+}
 
 /// Single source of truth for the original long-entry contract.
 pub const DONCHIAN_LOOKBACK_BOUNDS: (usize, usize) = (22, 45);
@@ -146,19 +190,19 @@ fn default_volume_multiplier() -> f64 {
     1.5
 }
 
-fn default_entry_family() -> crate::hypotheses::EntryFamily {
-    crate::hypotheses::EntryFamily::DonchianEma
+fn default_entry_family() -> EntryFamily {
+    EntryFamily::DonchianEma
 }
-fn default_exit_model() -> crate::hypotheses::ExitModel {
-    crate::hypotheses::ExitModel::AtrBracket
+fn default_exit_model() -> ExitModel {
+    ExitModel::AtrBracket
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyParams {
     #[serde(default = "default_entry_family")]
-    pub entry_family: crate::hypotheses::EntryFamily,
+    pub entry_family: EntryFamily,
     #[serde(default = "default_exit_model")]
-    pub exit_model: crate::hypotheses::ExitModel,
+    pub exit_model: ExitModel,
     #[serde(default)]
     pub direction: TradeDirection,
     #[serde(default = "default_stop_loss")]
@@ -594,14 +638,6 @@ pub struct BacktestResult {
 }
 
 impl BacktestResult {
-    /// Gross trading PnL, execution costs, and funding carry. Telemetry only;
-    /// this deliberately does not alter candidate eligibility or promotion.
-    pub fn pnl_decomposition(&self) -> crate::derivatives::PnlDecomposition {
-        crate::derivatives::PnlDecomposition::from_result(self)
-    }
-}
-
-impl BacktestResult {
     /// Forced liquidation is a hard replay failure. A result that contains a
     /// liquidation must never be promoted, even if later trades recover its
     /// net return or reported drawdown.
@@ -794,19 +830,13 @@ pub const DEFAULT_SUPER_BALANCE: f64 = 100.0;
 pub const DEFAULT_CORE_SUPER_BALANCE: f64 = 0.0;
 pub const DEFAULT_TESTING_BALANCE: f64 = 100.0;
 
-/// Returns configured interval and persisted BTCUSDT backtest statistics.
-/// (interval_min, return_pct, win_rate, profit_factor, total_trades, cumulative_pnl_usd)
-pub fn symbol_promoted_stats(_ticker: &str) -> (usize, f64, f64, f64, usize, f64) {
-    let root = tr_data::runtime_dir();
-    if let Some(stats) = crate::storage::load_promoted_stats(&root, tr_data::BYBIT_SYMBOL) {
-        return (
-            stats.interval,
-            stats.return_pct,
-            stats.win_rate,
-            stats.profit_factor,
-            stats.total_trades,
-            stats.cum_pnl_usd,
-        );
-    }
-    (35, 0.0, 0.0, 0.0, 0, 0.0)
+/// Shared winner gate used by research, promotion, and ranking.
+pub fn is_promotion_eligible(res: &BacktestResult) -> bool {
+    let (_, _, campaign_profit_factor) = res.campaign_metrics();
+    !res.contains_liquidation()
+        && res.total_return_pct > 0.0
+        && !res.trades.is_empty()
+        && campaign_profit_factor >= 1.0
+        && res.max_drawdown.is_finite()
+        && (0.0..MAX_FULL_WINDOW_DRAWDOWN_PCT).contains(&res.max_drawdown)
 }
