@@ -455,16 +455,6 @@ fn encode_query_component(value: &str) -> String {
     out
 }
 
-fn parse_positive_finite_ticker_number(row: &Value, field: &str) -> Result<f64> {
-    row[field]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Bybit ticker field {field} is missing"))?
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .ok_or_else(|| anyhow::anyhow!("Bybit ticker field {field} is invalid"))
-}
-
 fn parse_funding_row(row: &Value, index: usize) -> Result<(i64, f64)> {
     let ts_ms = row["fundingRateTimestamp"]
         .as_str()
@@ -489,9 +479,7 @@ pub struct BybitClient {
     base: String,
     creds: Option<BybitCredentials>,
     latest_bbo: Arc<RwLock<Option<(i64, f64, f64)>>>,
-    latest_rest_bbo: Arc<RwLock<Option<(i64, f64, f64)>>>,
     latest_rest_quote: Arc<RwLock<Option<(i64, f64)>>>,
-    last_rest_bbo_attempt: Arc<RwLock<Option<i64>>>,
     last_rest_quote_attempt: Arc<RwLock<Option<i64>>>,
     rest_gate: Arc<Mutex<tokio::time::Instant>>,
     kline_telemetry: Arc<RwLock<BybitKlineFetchTelemetry>>,
@@ -556,9 +544,7 @@ impl BybitClient {
             base: base.trim_end_matches('/').into(),
             creds: BybitCredentials::from_keychain_or_env(),
             latest_bbo: Arc::new(RwLock::new(None)),
-            latest_rest_bbo: Arc::new(RwLock::new(None)),
             latest_rest_quote: Arc::new(RwLock::new(None)),
-            last_rest_bbo_attempt: Arc::new(RwLock::new(None)),
             last_rest_quote_attempt: Arc::new(RwLock::new(None)),
             kline_telemetry: Arc::new(RwLock::new(BybitKlineFetchTelemetry::default())),
             rest_gate: Arc::new(Mutex::new(
@@ -594,58 +580,6 @@ impl BybitClient {
             && bid > 0.0
             && ask >= bid)
             .then_some((bid, ask))
-    }
-
-    /// Fetches a validated best bid/ask from Bybit's public v5 ticker endpoint.
-    /// The WebSocket cache remains the primary source; this REST path is paced
-    /// by the same shared gate and has a short local cooldown.
-    pub async fn fetch_best_bid_ask_rest(&self) -> Result<(f64, f64)> {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        if let Some((ts, bid, ask)) = *self.latest_rest_bbo.read().await
-            && timestamp_is_fresh(now_ms, ts, 4_999)
-        {
-            return Ok((bid, ask));
-        }
-        {
-            let mut last_attempt = self.last_rest_bbo_attempt.write().await;
-            if last_attempt.is_some_and(|ts| timestamp_is_fresh(now_ms, ts, 999)) {
-                bail!("Bybit ticker BBO REST cooldown active");
-            }
-            *last_attempt = Some(now_ms);
-        }
-        self.rest_slot().await;
-        *self.last_rest_bbo_attempt.write().await = Some(chrono::Utc::now().timestamp_millis());
-        let http_response = self
-            .http
-            .get(format!("{}/v5/market/tickers", self.base))
-            .query(&[("category", BYBIT_CATEGORY), ("symbol", BYBIT_SYMBOL)])
-            .send()
-            .await?;
-        let response = parse_bybit_json_response(http_response, "Bybit ticker BBO").await?;
-        if response["retCode"].as_i64() != Some(0) {
-            bail!(
-                "Bybit ticker rejected request: {}",
-                response["retMsg"].as_str().unwrap_or("unknown error")
-            );
-        }
-        let row = response["result"]["list"]
-            .as_array()
-            .and_then(|rows| rows.first())
-            .ok_or_else(|| anyhow::anyhow!("Bybit ticker response contained no BTCUSDT row"))?;
-        let bid = parse_positive_finite_ticker_number(row, "bid1Price")?;
-        let ask = parse_positive_finite_ticker_number(row, "ask1Price")?;
-        if ask < bid {
-            bail!("Bybit ticker returned crossed BBO: bid={bid}, ask={ask}");
-        }
-        let response_ts = response["time"]
-            .as_i64()
-            .ok_or_else(|| anyhow::anyhow!("Bybit ticker response missing timestamp"))?;
-        let response_now_ms = chrono::Utc::now().timestamp_millis();
-        if !timestamp_is_fresh(response_now_ms, response_ts, 30_000) {
-            bail!("Bybit ticker BBO response is stale");
-        }
-        *self.latest_rest_bbo.write().await = Some((response_now_ms, bid, ask));
-        Ok((bid, ask))
     }
 
     /// Authenticated account read. Credentials are also used by the explicit
@@ -1377,11 +1311,6 @@ impl BybitClient {
         self.fetch_recent_candles_for_tf(tf, required).await
     }
 
-    pub async fn fetch_trailing_5m_candles(&self) -> Result<Vec<Bar>> {
-        self.fetch_trailing_candles_for_tf(tr_core::Timeframe::M30)
-            .await
-    }
-
     /// Fetches a recent window for `tf` (5m, 15m, or 30m) using Bybit's maximum 1,000-row pages.
     /// Requests larger than 1,000 bars are split into REST pages and merged.
     pub async fn fetch_recent_candles_for_tf(
@@ -1508,11 +1437,6 @@ impl BybitClient {
         Ok(all)
     }
 
-    pub async fn fetch_recent_5m_candles(&self, requested: usize) -> Result<Vec<Bar>> {
-        self.fetch_recent_candles_for_tf(tr_core::Timeframe::M30, requested)
-            .await
-    }
-
     /// Runs the potentially long paginated market-data operation on a
     /// dedicated blocking-pool worker.
     pub async fn fetch_recent_candles_for_tf_hard_timeout(
@@ -1534,15 +1458,6 @@ impl BybitClient {
             Ok(Err(error)) => bail!("market-data worker failed: {error}"),
             Err(_) => bail!("market-data worker timed out after {}s", timeout.as_secs()),
         }
-    }
-
-    pub async fn fetch_recent_5m_candles_hard_timeout(
-        &self,
-        requested: usize,
-        timeout: Duration,
-    ) -> Result<Vec<Bar>> {
-        self.fetch_recent_candles_for_tf_hard_timeout(tr_core::Timeframe::M30, requested, timeout)
-            .await
     }
 
     /// Fetches Bybit's persisted funding settlements for the requested window.
@@ -2181,9 +2096,7 @@ mod tests {
                 api_secret: "test-secret".into(),
             }),
             latest_bbo: Arc::new(RwLock::new(None)),
-            latest_rest_bbo: Arc::new(RwLock::new(None)),
             latest_rest_quote: Arc::new(RwLock::new(None)),
-            last_rest_bbo_attempt: Arc::new(RwLock::new(None)),
             last_rest_quote_attempt: Arc::new(RwLock::new(None)),
             kline_telemetry: Arc::new(RwLock::new(BybitKlineFetchTelemetry::default())),
             rest_gate: Arc::new(Mutex::new(
@@ -2302,23 +2215,6 @@ mod tests {
     }
 
     #[test]
-    fn validates_rest_ticker_bbo_fields() {
-        let row = serde_json::json!({"bid1Price": "100.0", "ask1Price": "100.5"});
-        assert_eq!(
-            parse_positive_finite_ticker_number(&row, "bid1Price").unwrap(),
-            100.0
-        );
-        assert!(
-            parse_positive_finite_ticker_number(
-                &serde_json::json!({"bid1Price": "NaN"}),
-                "bid1Price"
-            )
-            .is_err()
-        );
-        assert!(parse_positive_finite_ticker_number(&serde_json::json!({}), "ask1Price").is_err());
-    }
-
-    #[test]
     fn rejects_malformed_funding_rows_instead_of_skipping_them() {
         let valid =
             serde_json::json!({"fundingRateTimestamp": "1700000000000", "fundingRate": "0.001"});
@@ -2333,14 +2229,6 @@ mod tests {
         ] {
             assert!(parse_funding_row(&row, 1).is_err());
         }
-    }
-
-    #[test]
-    fn rejects_crossed_rest_ticker_bbo() {
-        let row = serde_json::json!({"bid1Price": "101.0", "ask1Price": "100.5"});
-        let bid = parse_positive_finite_ticker_number(&row, "bid1Price").unwrap();
-        let ask = parse_positive_finite_ticker_number(&row, "ask1Price").unwrap();
-        assert!(ask < bid);
     }
 
     #[test]
@@ -2588,9 +2476,7 @@ mod tests {
                 api_secret: "test-secret".into(),
             }),
             latest_bbo: Arc::new(RwLock::new(None)),
-            latest_rest_bbo: Arc::new(RwLock::new(None)),
             latest_rest_quote: Arc::new(RwLock::new(None)),
-            last_rest_bbo_attempt: Arc::new(RwLock::new(None)),
             last_rest_quote_attempt: Arc::new(RwLock::new(None)),
             kline_telemetry: Arc::new(RwLock::new(BybitKlineFetchTelemetry::default())),
             rest_gate: Arc::new(Mutex::new(
@@ -2653,9 +2539,7 @@ mod tests {
                 api_secret: "test-secret".into(),
             }),
             latest_bbo: Arc::new(RwLock::new(None)),
-            latest_rest_bbo: Arc::new(RwLock::new(None)),
             latest_rest_quote: Arc::new(RwLock::new(None)),
-            last_rest_bbo_attempt: Arc::new(RwLock::new(None)),
             last_rest_quote_attempt: Arc::new(RwLock::new(None)),
             rest_gate: Arc::new(Mutex::new(
                 tokio::time::Instant::now() - Duration::from_secs(1),
@@ -2768,7 +2652,7 @@ mod tests {
 
         let client = loopback_client(format!("http://{addr}"));
         let err = client
-            .fetch_recent_5m_candles(10)
+            .fetch_recent_candles_for_tf(tr_core::Timeframe::M30, 10)
             .await
             .expect_err("empty-page tail truncation must return Err");
         assert!(
@@ -2858,7 +2742,7 @@ mod tests {
 
         let client = loopback_client(format!("http://{addr}"));
         let err = client
-            .fetch_best_bid_ask_rest()
+            .fetch_funding_history(0, 1_000)
             .await
             .expect_err("HTTP 400 should return Err");
         let msg = format!("{err:#}");
@@ -2881,7 +2765,11 @@ mod tests {
         let client = loopback_client(format!("http://{addr}"));
         let started = tokio::time::Instant::now();
         let result = client
-            .fetch_recent_5m_candles_hard_timeout(1, Duration::from_millis(50))
+            .fetch_recent_candles_for_tf_hard_timeout(
+                tr_core::Timeframe::M30,
+                1,
+                Duration::from_millis(50),
+            )
             .await;
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
