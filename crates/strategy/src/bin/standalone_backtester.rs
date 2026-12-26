@@ -256,10 +256,23 @@ fn score_combined_report(
     if !risk_adjusted.is_finite() {
         return None;
     }
-    let wr_weight = (win_rate / 100.0).clamp(0.0, 1.0);
-    let sample_confidence = ((trade_count.min(25) as f64) / 25.0).sqrt();
-    let composite = if risk_adjusted >= 0.0 {
-        risk_adjusted * wr_weight * sample_confidence
+    // Institutional composite score:
+    //   Log-Calmar (Kelly log-wealth growth / max(DD, 5%))
+    //   * Wilson lower-bound win rate (z = 1.0, penalizes tiny-sample 100% flukes)
+    //   * Bayesian sample-size shrinkage n / (n + 10)
+    let n = trade_count as f64;
+    let p = (win_rate / 100.0).clamp(0.0, 1.0);
+    let z = 1.0_f64;
+    let denom = 1.0 + (z * z) / n;
+    let center = p + (z * z) / (2.0 * n);
+    let margin = z * ((p * (1.0 - p) + (z * z) / (4.0 * n)) / n).sqrt();
+    let wilson_wr = ((center - margin) / denom).clamp(0.0, 1.0);
+    let bayesian_conf = n / (n + 10.0);
+    let dd_frac = (max_drawdown / 100.0).max(0.05);
+    let ret_frac = total_return_pct / 100.0;
+    let composite = if ret_frac > 0.0 {
+        let log_calmar = (1.0 + ret_frac).ln() / dd_frac;
+        log_calmar * wilson_wr * bayesian_conf
     } else {
         risk_adjusted
     };
