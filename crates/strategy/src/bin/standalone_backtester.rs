@@ -234,7 +234,7 @@ fn timeframe_from_interval_minutes(interval_minutes: usize) -> tr_core::Timefram
 
 fn score_combined_report(
     report: &StagedResearchReport,
-) -> Option<(f64, f64, f64, f64, usize)> {
+) -> Option<(f64, f64, f64, f64, f64, usize)> {
     let cls = report.combined_long_short.as_ref()?;
     let res = &cls.result;
     let trade_count = res.total_trades.max(res.trades.len());
@@ -255,7 +255,15 @@ fn score_combined_report(
     if !risk_adjusted.is_finite() {
         return None;
     }
+    let wr_weight = (win_rate / 100.0).clamp(0.0, 1.0);
+    let sample_confidence = ((trade_count.min(25) as f64) / 25.0).sqrt();
+    let composite = if risk_adjusted >= 0.0 {
+        risk_adjusted * wr_weight * sample_confidence
+    } else {
+        risk_adjusted
+    };
     Some((
+        composite,
         win_rate,
         risk_adjusted,
         total_return_pct,
@@ -275,7 +283,7 @@ fn select_best_timeframe_winner(
         usize,
         Vec<tr_core::Bar>,
         StagedResearchReport,
-        (f64, f64, f64, f64, usize),
+        (f64, f64, f64, f64, f64, usize),
     )> = Vec::new();
     for (interval_minutes, candles, report) in candidates {
         if let Some(metrics) = score_combined_report(&report) {
@@ -293,8 +301,9 @@ fn select_best_timeframe_winner(
         .max_by(|(_, a), (_, b)| {
             a.3.0
                 .total_cmp(&b.3.0)
-                .then_with(|| a.3.1.total_cmp(&b.3.1))
                 .then_with(|| a.3.2.total_cmp(&b.3.2))
+                .then_with(|| a.3.1.total_cmp(&b.3.1))
+                .then_with(|| a.3.3.total_cmp(&b.3.3))
         })
         .map(|(idx, _)| idx)
         .expect("non-empty scored candidates");
@@ -302,7 +311,7 @@ fn select_best_timeframe_winner(
     let comparison: Vec<TimeframeComparisonEntry> = scored
         .iter()
         .enumerate()
-        .map(|(idx, (interval_minutes, _, _, (wr, ras, ret, dd, trades)))| {
+        .map(|(idx, (interval_minutes, _, _, (_comp, wr, ras, ret, dd, trades)))| {
             TimeframeComparisonEntry {
                 interval_minutes: *interval_minutes,
                 win_rate: *wr,
@@ -998,7 +1007,8 @@ mod tests {
     }
 
     #[test]
-    fn select_best_timeframe_winner_picks_highest_win_rate_with_tie_breakers() {
+    fn select_best_timeframe_winner_balances_return_dd_win_rate_and_sample_size() {
+        // 30m has much higher risk-adjusted return (8.0) with strong WR (68%) vs 15m (ras=2.0, WR=71%)
         let r5 = make_mock_report(5, 62.5, 4.0, 2.0);
         let r15 = make_mock_report(15, 71.0, 3.0, 1.5);
         let r30 = make_mock_report(30, 68.0, 8.0, 1.0);
@@ -1008,20 +1018,20 @@ mod tests {
             (30, Vec::new(), r30),
         ])
         .unwrap();
-        assert_eq!(winner.window.interval_minutes, 15);
+        assert_eq!(winner.window.interval_minutes, 30);
         assert_eq!(comparison.len(), 3);
-        assert!(comparison.iter().any(|c| c.interval_minutes == 15 && c.selected));
+        assert!(comparison.iter().any(|c| c.interval_minutes == 30 && c.selected));
         assert!(comparison.iter().any(|c| c.interval_minutes == 5 && !c.selected));
-        assert!(comparison.iter().any(|c| c.interval_minutes == 30 && !c.selected));
+        assert!(comparison.iter().any(|c| c.interval_minutes == 15 && !c.selected));
 
-        // Tie on win_rate breaks by risk_adjusted_score (return / max(dd, 1.0))
-        let t5 = make_mock_report(5, 70.0, 6.0, 3.0); // ras = 2.0
-        let t30 = make_mock_report(30, 70.0, 5.0, 1.0); // ras = 5.0
-        let (_, tie_winner, _) = select_best_timeframe_winner(vec![
+        // Equal risk-adjusted return breaks by higher win_rate
+        let t5 = make_mock_report(5, 70.0, 6.0, 3.0); // ras = 2.0, wr = 70%
+        let t15 = make_mock_report(15, 85.0, 6.0, 3.0); // ras = 2.0, wr = 85%
+        let (_, wr_winner, _) = select_best_timeframe_winner(vec![
             (5, Vec::new(), t5),
-            (30, Vec::new(), t30),
+            (15, Vec::new(), t15),
         ])
         .unwrap();
-        assert_eq!(tie_winner.window.interval_minutes, 30);
+        assert_eq!(wr_winner.window.interval_minutes, 15);
     }
 }
