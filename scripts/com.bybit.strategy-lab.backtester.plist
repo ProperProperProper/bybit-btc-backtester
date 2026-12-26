@@ -6,10 +6,10 @@
 	<string>com.bybit.strategy-lab.backtester</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Users/local.local/Projects/bybit-btc-backtester/target/release/standalone_backtester</string>
+		<string>/path/to/bybit-btc-backtester/target/release/standalone_backtester</string>
 	</array>
 	<key>WorkingDirectory</key>
-	<string>/Users/local.local/Projects/bybit-btc-backtester</string>
+	<string>/path/to/bybit-btc-backtester</string>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
