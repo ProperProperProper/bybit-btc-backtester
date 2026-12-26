@@ -383,9 +383,6 @@ fn load_snapshot_for_tf(path: &Path, tf: tr_core::Timeframe) -> Result<Vec<tr_co
     }
 }
 
-fn load_snapshot(path: &Path) -> Result<Vec<tr_core::Bar>> {
-    load_snapshot_for_tf(path, tr_core::Timeframe::M30)
-}
 fn start(state: Arc<Mutex<AppState>>, db: PathBuf) {
     let go = {
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -869,13 +866,7 @@ fn main() -> Result<()> {
         .as_ref()
         .map(|p| timeframe_from_interval_minutes(p.report.window.interval_minutes))
         .unwrap_or(tr_core::Timeframe::M30);
-    let initial_candles = if initial_tf == tr_core::Timeframe::M30 {
-        load_snapshot_for_tf(&db, initial_tf)
-            .or_else(|_| load_snapshot(&db))
-            .unwrap_or_default()
-    } else {
-        load_snapshot_for_tf(&db, initial_tf).unwrap_or_default()
-    };
+    let initial_candles = load_snapshot_for_tf(&db, initial_tf).unwrap_or_default();
     let (initial_state, initial_report, initial_jepa, initial_comparison) = match restored {
         Some(p) => (
             RunState::Complete {

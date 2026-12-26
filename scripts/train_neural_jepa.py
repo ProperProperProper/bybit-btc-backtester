@@ -197,7 +197,6 @@ def build_causal_dataset(
     ema_fast = 0.0
     ema_slow = 0.0
     atr = 1e-6
-    vol_ema = 1.0
     raw_vol_ema = 1.0
     ret_sq_ema = 1e-6
     prev_close = 0.0
@@ -221,7 +220,6 @@ def build_causal_dataset(
             ema_slow = c
             prev_close = o if o > 0.0 else c
             atr = max(abs(h - l), 1e-6)
-            vol_ema = max(math.log1p(v), 1e-3)
             raw_vol_ema = max(v, 1e-3)
 
         ret1 = math.log(c / prev_close) if prev_close > 0.0 else 0.0
@@ -254,7 +252,6 @@ def build_causal_dataset(
         realized_vol = math.sqrt(max(ret_sq_ema, 1e-12))
 
         log_vol = math.log1p(v)
-        vol_ema = 0.9 * vol_ema + 0.1 * log_vol
         raw_vol_ema = 0.9 * raw_vol_ema + 0.1 * max(v, 1e-3)
         rel_volume = min(v / max(raw_vol_ema, 1e-3), 10.0)
 
@@ -661,7 +658,7 @@ def prepare_timeframe_samples(
     )
 
     end_indices = list(range(end_start, end_stop))
-    train_n = max(8, sum(1 for idx in end_indices if idx < split_idx))
+    train_n = max(8, sum(1 for idx in end_indices if idx + max_h < split_idx))
     if train_n >= n_samples - 4:
         train_n = n_samples - 4
 

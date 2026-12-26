@@ -141,11 +141,6 @@ pub fn optimizer_progress() -> (usize, usize) {
     )
 }
 
-#[allow(dead_code)]
-pub(crate) fn record_optimizer_candidate() {
-    OPTIMIZER_COMPLETED.fetch_add(1, Ordering::Relaxed);
-}
-
 /// Returns the only allowed optimization/live interval for BTCUSDT.
 pub fn active_intervals_for_ts(ts: i64) -> &'static [usize] {
     let _ = ts;

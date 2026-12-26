@@ -6,7 +6,6 @@ use crate::exits::{
 use crate::model::{BacktestResult, StrategyMarker, StrategyParams, Trade, TradeDirection};
 use crate::signals::{evaluate_signals, hypothesis_router_entry_direction};
 use chrono::DateTime;
-use serde::Deserialize;
 use tr_core::Bar;
 
 fn persisted_funding_events(start_ts: i64, end_ts: i64) -> Vec<tr_data::FundingEvent> {
@@ -14,79 +13,6 @@ fn persisted_funding_events(start_ts: i64, end_ts: i64) -> Vec<tr_data::FundingE
         .ok()
         .and_then(|cache| cache.load_funding_events(start_ts, end_ts).ok())
         .unwrap_or_default()
-}
-
-/// A persisted Bybit BBO snapshot used only by historical backtests.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HistoricalBboSnapshot {
-    pub ts: i64,
-    pub bid: f64,
-    pub ask: f64,
-}
-
-/// Historical quotes older than this cannot represent the execution quote.
-/// Replay falls back to the explicit slippage model when the book is stale.
-pub const MAX_HISTORICAL_BBO_AGE_SECONDS: i64 = 60;
-
-#[derive(Debug, Deserialize)]
-struct RawBboSnapshot {
-    bid: f64,
-    ask: f64,
-    #[serde(default)]
-    ts: Option<i64>,
-}
-
-/// Parses persisted `BarCache::load_market_events("bbo", ...)` rows.
-/// Events are sorted and deduplicated by timestamp; malformed, crossed, or
-/// non-positive snapshots are discarded rather than influencing a replay.
-pub fn parse_causal_bbo_snapshots(events: &[(i64, String)]) -> Vec<HistoricalBboSnapshot> {
-    let mut parsed: Vec<_> = events
-        .iter()
-        .filter_map(|(event_ts, payload)| {
-            let raw = serde_json::from_str::<RawBboSnapshot>(payload).ok()?;
-            // Bybit websocket payloads carry milliseconds while BarCache rows
-            // are keyed in seconds. Normalize both representations before the
-            // causal lookup.
-            let ts = raw.ts.unwrap_or(*event_ts);
-            let ts = if ts > 100_000_000_000 { ts / 1_000 } else { ts };
-            (ts > 0
-                && raw.bid.is_finite()
-                && raw.ask.is_finite()
-                && raw.bid > 0.0
-                && raw.ask >= raw.bid)
-                .then_some(HistoricalBboSnapshot {
-                    ts,
-                    bid: raw.bid,
-                    ask: raw.ask,
-                })
-        })
-        .collect();
-    parsed.sort_by_key(|snapshot| snapshot.ts);
-    parsed.dedup_by_key(|snapshot| snapshot.ts);
-    parsed
-}
-
-#[cfg(test)]
-fn causal_bbo_fill(
-    snapshots: &[HistoricalBboSnapshot],
-    ts: i64,
-    is_buy: bool,
-    fallback: f64,
-    fallback_slip: f64,
-) -> f64 {
-    let bbo = snapshots
-        .partition_point(|snapshot| snapshot.ts <= ts)
-        .checked_sub(1)
-        .and_then(|index| snapshots.get(index));
-    match bbo.filter(|snapshot| ts.saturating_sub(snapshot.ts) <= MAX_HISTORICAL_BBO_AGE_SECONDS) {
-        // Historical BBOs are the reference quote, not a free fill. Apply the
-        // same adverse impact used by the paper executor so replay and paper
-        // cannot diverge merely because a quote snapshot is available.
-        Some(snapshot) if is_buy => snapshot.ask * (1.0 + fallback_slip),
-        Some(snapshot) => snapshot.bid * (1.0 - fallback_slip),
-        None if is_buy => fallback * (1.0 + fallback_slip),
-        None => fallback * (1.0 - fallback_slip),
-    }
 }
 
 fn signed_gross_pnl(
@@ -1026,26 +952,6 @@ mod tests {
     }
 
     #[test]
-    fn persisted_bbo_parser_is_causal_and_rejects_bad_snapshots() {
-        let events = vec![
-            (120, r#"{"bid":99.0,"ask":100.0}"#.to_string()),
-            (60, r#"{"bid":98.0,"ask":97.0}"#.to_string()),
-            (180, r#"not-json"#.to_string()),
-            (120, r#"{"bid":100.0,"ask":101.0}"#.to_string()),
-        ];
-        let parsed = parse_causal_bbo_snapshots(&events);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(
-            parsed[0],
-            HistoricalBboSnapshot {
-                ts: 120,
-                bid: 99.0,
-                ask: 100.0
-            }
-        );
-    }
-
-    #[test]
     fn five_hundred_candle_replay_is_deterministic_for_parity_fixture() {
         let bars = mk_bars(500);
         let params = StrategyParams::default();
@@ -1092,28 +998,6 @@ mod tests {
         assert_eq!(
             execution_fee(10_000.0, 0.0),
             tr_data::calculate_bybit_execution_fee(10_000.0, false)
-        );
-    }
-
-    #[test]
-    fn bbo_fill_uses_last_snapshot_at_or_before_execution_time() {
-        let snapshots = vec![HistoricalBboSnapshot {
-            ts: 100,
-            bid: 99.0,
-            ask: 101.0,
-        }];
-        assert_eq!(causal_bbo_fill(&snapshots, 100, true, 110.0, 0.01), 102.01);
-        assert_eq!(causal_bbo_fill(&snapshots, 100, false, 110.0, 0.01), 98.01);
-        assert_eq!(causal_bbo_fill(&snapshots, 99, true, 110.0, 0.01), 111.1);
-        assert_eq!(
-            causal_bbo_fill(
-                &snapshots,
-                100 + MAX_HISTORICAL_BBO_AGE_SECONDS + 1,
-                true,
-                110.0,
-                0.01
-            ),
-            111.1
         );
     }
 

@@ -1,4 +1,4 @@
-//! Lightweight JEPA latent regime & anomaly analyzer for 35m BTCUSDT candles
+//! Lightweight JEPA latent regime & anomaly analyzer for BTCUSDT candles
 //! and winning backtest candidates, with persistent strategy bag storage.
 
 use crate::alternative_grid::AlternativeGridParams;
@@ -260,7 +260,7 @@ pub fn select_winning_candidate(
     report.combined_long_short.as_ref()
 }
 
-/// Analyzes the winning candidate's trades against JEPA-tagged 35m candles.
+/// Analyzes the winning candidate's trades against JEPA-tagged candles.
 pub fn analyze_winner_with_jepa(
     run_id: &str,
     winner: &StagedCandidateReport,
@@ -517,10 +517,14 @@ pub fn estimate_regime_uncertainty(bars: &[Bar], lookback: usize) -> f64 {
             // Deterministic alternating phase per (perturbation, bar).
             let phase = ((i.wrapping_mul(31).wrapping_add(k.wrapping_mul(17))) % 7) as f64 - 3.0;
             let jitter = 1.0 + scale * (phase / 3.0);
-            let close = (b.close * jitter).max(1e-6);
-            let open = (b.open * (1.0 - 0.5 * scale * (phase / 3.0))).max(1e-6);
-            let high = (b.high * jitter).max(open).max(close);
-            let low = (b.low * jitter).min(open).min(close).max(1e-6);
+            let base_close = if b.close.is_finite() && b.close > 0.0 { b.close } else { 1.0 };
+            let base_open = if b.open.is_finite() && b.open > 0.0 { b.open } else { base_close };
+            let base_high = if b.high.is_finite() && b.high > 0.0 { b.high } else { base_close };
+            let base_low = if b.low.is_finite() && b.low > 0.0 { b.low } else { base_close };
+            let close = (base_close * jitter).max(1e-6);
+            let open = (base_open * (1.0 - 0.5 * scale * (phase / 3.0))).max(1e-6);
+            let high = (base_high * jitter).max(open).max(close);
+            let low = (base_low * jitter).min(open).min(close).max(1e-6);
             perturbed.push(Bar {
                 ts: b.ts,
                 open,

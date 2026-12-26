@@ -45,7 +45,7 @@ pub use alternative_grid::{
     run_alternative_grid_event_stream_range,
 };
 pub use backtest::{
-    parse_causal_bbo_snapshots, run_backtest, run_backtest_range,
+    run_backtest, run_backtest_range,
     run_backtest_range_with_entry_families, stitch_walk_forward_results, trades_to_markers,
 };
 pub use canonical::{

@@ -175,11 +175,6 @@ fn ensure_contiguous_for_tf(bars: &[Bar], tf: tr_core::Timeframe) -> Result<()> 
     Ok(())
 }
 
-#[allow(dead_code)]
-fn ensure_contiguous_5m(bars: &[Bar]) -> Result<()> {
-    ensure_contiguous_for_tf(bars, tr_core::Timeframe::M30)
-}
-
 /// A real Bybit execution fill returned by the authenticated execution-history
 /// endpoint. This is read-only and is deliberately separate from paper fills.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2354,7 +2349,8 @@ mod tests {
             Bar::new(1_700_000_000, 1.0, 1.0, 1.0, 1.0, 1.0),
             Bar::new(1_700_000_120, 1.0, 1.0, 1.0, 1.0, 1.0),
         ];
-        let error = ensure_contiguous_5m(&bars).expect_err("missing 5m candle must fail closed");
+        let error = ensure_contiguous_for_tf(&bars, tr_core::Timeframe::M30)
+            .expect_err("missing 5m candle must fail closed");
         assert!(error.to_string().contains("candle gap"));
     }
 

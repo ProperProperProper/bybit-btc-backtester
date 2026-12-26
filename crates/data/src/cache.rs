@@ -37,10 +37,6 @@ impl BarCache {
         self.store(crate::bybit::BYBIT_SYMBOL, tf, bars)
     }
 
-    pub fn persist_completed_35m(&mut self, bars: &[Bar]) -> Result<()> {
-        self.persist_completed_for_tf(Timeframe::M30, bars)
-    }
-
     pub fn freeze_completed_24h(&mut self, bars: &[Bar]) -> Result<usize> {
         let mut completed: Vec<Bar> = bars
             .iter()
