@@ -547,16 +547,194 @@ fn optimize_combined_long_short(
         }
     }
 
-    let (_, long_allocation, short_allocation, result) = best?;
+    let (_, long_allocation, short_allocation, initial_result) = best?;
+    let (long_params, short_params, result) = fine_tune_combined_winner(
+        symbol,
+        interval_minutes,
+        window,
+        config,
+        long_cand.params.clone(),
+        short_cand.params.clone(),
+        long_allocation,
+        short_allocation,
+        initial_result,
+    );
     Some(CombinedLongShortReport {
         best_long_candidate_id: long_cand.candidate_id.clone(),
         best_short_candidate_id: short_cand.candidate_id.clone(),
-        long_params: long_cand.params.clone(),
-        short_params: short_cand.params.clone(),
+        long_params,
+        short_params,
         long_allocation,
         short_allocation,
         result,
     })
+}
+
+fn is_better_combined_result(cand: &BacktestResult, current: &BacktestResult) -> bool {
+    if cand.total_trades < 2 || !cand.total_return_pct.is_finite() {
+        return false;
+    }
+    let cand_score = risk_adjusted_score(cand);
+    let curr_score = risk_adjusted_score(current);
+    cand_score > curr_score
+        || ((cand_score - curr_score).abs() <= 1e-12
+            && cand.total_return_pct > current.total_return_pct)
+}
+
+fn micro_mutate_params(base: &AlternativeGridParams) -> Vec<AlternativeGridParams> {
+    use crate::alternative_grid::{GridConstruction, GridExitFamily};
+    const SCALES: [f64; 4] = [0.85, 0.92, 1.08, 1.15];
+    let mut mutations = Vec::new();
+
+    for scale in SCALES {
+        let mut cand = base.clone();
+        match &mut cand.construction {
+            GridConstruction::Percentage { spacing_pct } => {
+                *spacing_pct *= scale;
+            }
+            GridConstruction::AtrSpaced { multiplier, .. } => {
+                *multiplier *= scale;
+            }
+            GridConstruction::VolatilityAdaptive {
+                base_spacing_pct, ..
+            } => {
+                *base_spacing_pct *= scale;
+            }
+        }
+        if cand.validate().is_ok() {
+            mutations.push(cand);
+        }
+    }
+
+    for delta_levels in [
+        base.levels.saturating_sub(1).clamp(1, 8),
+        (base.levels + 1).clamp(1, 8),
+    ] {
+        if delta_levels != base.levels {
+            let mut cand = base.clone();
+            cand.levels = delta_levels;
+            if cand.validate().is_ok() {
+                mutations.push(cand);
+            }
+        }
+    }
+
+    for idx in 0..base.exits.len() {
+        for scale in SCALES {
+            let mut cand = base.clone();
+            let mutated = match &mut cand.exits[idx] {
+                GridExitFamily::AtrTrailing { multiplier, .. } => {
+                    *multiplier *= scale;
+                    true
+                }
+                GridExitFamily::CrossDownFull { min_profit_pct } => {
+                    *min_profit_pct *= scale;
+                    true
+                }
+                GridExitFamily::TimedProfit { min_profit_pct, .. } => {
+                    *min_profit_pct *= scale;
+                    true
+                }
+                GridExitFamily::RsiOverboughtExit { threshold, .. } => {
+                    *threshold *= scale;
+                    true
+                }
+                GridExitFamily::SmartBreakeven {
+                    arm_atr_multiple, ..
+                } => {
+                    *arm_atr_multiple *= scale;
+                    true
+                }
+                GridExitFamily::Ratchet { step, .. } => {
+                    *step *= scale;
+                    true
+                }
+                _ => false,
+            };
+            if mutated && cand.validate().is_ok() {
+                mutations.push(cand);
+            }
+        }
+    }
+
+    mutations
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fine_tune_combined_winner(
+    symbol: &str,
+    interval_minutes: usize,
+    window: &[Bar],
+    config: StagedResearchConfig,
+    mut best_long: AlternativeGridParams,
+    mut best_short: AlternativeGridParams,
+    long_allocation: f64,
+    short_allocation: f64,
+    mut best_result: BacktestResult,
+) -> (AlternativeGridParams, AlternativeGridParams, BacktestResult) {
+    for _pass in 0..2 {
+        let mut improved = false;
+
+        let long_mutations = micro_mutate_params(&best_long);
+        for cand_long in long_mutations {
+            let combined_params = crate::alternative_grid::CombinedLongShortParams {
+                long: cand_long.clone(),
+                short: best_short.clone(),
+                long_allocation,
+                short_allocation,
+            };
+            if let Ok(cand_res) = crate::alternative_grid::run_combined_long_short_replay_range(
+                symbol,
+                interval_minutes,
+                window,
+                combined_params,
+                config.capital,
+                config.slippage_bps,
+                config.commission,
+                config.warmup_start,
+                window.len(),
+                None,
+            ) && is_better_combined_result(&cand_res, &best_result)
+            {
+                best_long = cand_long;
+                best_result = cand_res;
+                improved = true;
+            }
+        }
+
+        let short_mutations = micro_mutate_params(&best_short);
+        for cand_short in short_mutations {
+            let combined_params = crate::alternative_grid::CombinedLongShortParams {
+                long: best_long.clone(),
+                short: cand_short.clone(),
+                long_allocation,
+                short_allocation,
+            };
+            if let Ok(cand_res) = crate::alternative_grid::run_combined_long_short_replay_range(
+                symbol,
+                interval_minutes,
+                window,
+                combined_params,
+                config.capital,
+                config.slippage_bps,
+                config.commission,
+                config.warmup_start,
+                window.len(),
+                None,
+            ) && is_better_combined_result(&cand_res, &best_result)
+            {
+                best_short = cand_short;
+                best_result = cand_res;
+                improved = true;
+            }
+        }
+
+        if !improved {
+            break;
+        }
+    }
+
+    (best_long, best_short, best_result)
 }
 
 fn entry_only_pool(
