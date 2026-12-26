@@ -126,9 +126,7 @@ pub fn run_equation_backtest_range(
                 (Some(reason), Some(t.executable_exit_price(reason, price)))
             });
             let equation_exit = i + 1 >= equation_warmup
-                && context
-                    .evaluate_at_completed(&rewrite.exit, i)?
-                    .is_sign_positive();
+                && context.evaluate_at_completed(&rewrite.exit, i)? > 0.0;
             let action = adaptive_exit_decision(AdaptiveExitInput {
                 entry_price: entry,
                 current_price: risk_price.unwrap_or(candle.close),
@@ -260,9 +258,7 @@ pub fn run_equation_backtest_range(
                 &rewrite.entry_long
             };
             if i + 1 >= equation_warmup
-                && context
-                    .evaluate_at_completed(entry_expr, i)?
-                    .is_sign_positive()
+                && context.evaluate_at_completed(entry_expr, i)? > 0.0
             {
                 pending = true;
             }

@@ -126,22 +126,30 @@ pub fn replay(
             && bar.low <= bar.open.min(bar.close).min(bar.high)
             && bar.volume >= 0.0
     };
-    if candles
+    let step_secs = candles
         .windows(2)
-        .any(|window| window[1].ts <= window[0].ts || window[1].ts - window[0].ts != 30 * 60)
+        .next()
+        .map(|w| w[1].ts - w[0].ts)
+        .unwrap_or(0);
+    if !matches!(step_secs, 300 | 900 | 1800)
+        || candles
+            .windows(2)
+            .any(|window| window[1].ts <= window[0].ts || window[1].ts - window[0].ts != step_secs)
         || !candles.iter().all(valid_bar)
     {
         return Err(
-            "canonical replay requires valid chronological completed 35-minute candles".into(),
+            "canonical replay requires valid chronological completed 5m/15m/30m candles".into(),
         );
     }
+    let interval_minutes = (step_secs / 60) as usize;
     if range.score_start < 1
         || range.score_start >= range.score_end
         || range.score_end > candles.len()
     {
         return Err("canonical replay received an invalid score range".into());
     }
-    if candles.len() > (WARMUP_THIRTY_FIVE_MINUTE_BARS + CAMPAIGN_THIRTY_FIVE_MINUTE_BARS) * 2 {
+    let max_history = (WARMUP_THIRTY_FIVE_MINUTE_BARS + (5 * 24 * 60) / interval_minutes) * 2;
+    if candles.len() > max_history {
         return Err("canonical replay received unbounded history".into());
     }
     let score_start = range
@@ -156,7 +164,7 @@ pub fn replay(
     }
     let raw = run_alternative_grid_event_stream_range(
         symbol,
-        30,
+        interval_minutes,
         candles,
         spec.clone().params(),
         capital,
@@ -265,7 +273,7 @@ mod tests {
             },
         )
         .expect_err("canonical replay must reject non-35m candles");
-        assert!(err.contains("35-minute"));
+        assert!(err.contains("5m/15m/30m"));
     }
     #[test]
     fn activation_removes_historical_events() {

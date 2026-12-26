@@ -9,7 +9,10 @@
 #![allow(clippy::vec_init_then_push, clippy::single_element_loop)]
 
 use crate::alternative_grid::{AlternativeEntry, AlternativeGridParams};
-use crate::ema_grid_optimizer::{RESEARCH_WINDOW_35M_CANDLE_COUNT, exact_trailing_five_day_35m};
+use crate::ema_grid_optimizer::{
+    RESEARCH_WINDOW_35M_CANDLE_COUNT, exact_trailing_five_day_for_interval,
+    research_window_candle_count_for_interval,
+};
 use crate::equation::MarketRegime;
 use crate::model::BacktestResult;
 use crate::randomized_research::{
@@ -336,9 +339,26 @@ pub fn run_staged_research_with_seed_winner_progress(
     )
 }
 
-/// Production entry point for staged research.  Affinity is runtime state, so
-/// it must be resolved relative to the configured state root rather than the
-/// process working directory (which is not stable for a detached worker).
+pub fn run_staged_research_for_interval(
+    symbol: &str,
+    candles: &[Bar],
+    config: StagedResearchConfig,
+    bounds: RandomizedResearchBounds,
+    interval_minutes: usize,
+) -> Result<StagedResearchReport, String> {
+    run_staged_research_with_seed_winner_progress_in_dir_for_interval(
+        symbol,
+        candles,
+        config,
+        bounds,
+        None,
+        None,
+        Path::new("config"),
+        interval_minutes,
+    )
+}
+
+/// Production entry point for staged research (30m default wrapper).
 pub fn run_staged_research_with_seed_winner_progress_in_dir(
     symbol: &str,
     candles: &[Bar],
@@ -346,13 +366,38 @@ pub fn run_staged_research_with_seed_winner_progress_in_dir(
     bounds: RandomizedResearchBounds,
     previous_winner: Option<&AlternativeGridParams>,
     progress: Option<&(dyn Fn(ResearchStageKind, usize, usize) + Sync)>,
+    affinity_dir: &Path,
+) -> Result<StagedResearchReport, String> {
+    run_staged_research_with_seed_winner_progress_in_dir_for_interval(
+        symbol,
+        candles,
+        config,
+        bounds,
+        previous_winner,
+        progress,
+        affinity_dir,
+        30,
+    )
+}
+
+/// Production entry point for staged research parameterized by `interval_minutes` (5, 15, or 30).
+#[allow(clippy::too_many_arguments)]
+pub fn run_staged_research_with_seed_winner_progress_in_dir_for_interval(
+    symbol: &str,
+    candles: &[Bar],
+    config: StagedResearchConfig,
+    bounds: RandomizedResearchBounds,
+    previous_winner: Option<&AlternativeGridParams>,
+    progress: Option<&(dyn Fn(ResearchStageKind, usize, usize) + Sync)>,
     _affinity_dir: &Path,
+    interval_minutes: usize,
 ) -> Result<StagedResearchReport, String> {
     let config = config.validate()?;
-    let window = exact_trailing_five_day_35m(candles)?;
-    if window.len() != RESEARCH_WINDOW_35M_CANDLE_COUNT {
+    let expected_window_len = research_window_candle_count_for_interval(interval_minutes)?;
+    let window = exact_trailing_five_day_for_interval(candles, interval_minutes)?;
+    if window.len() != expected_window_len {
         return Err(format!(
-            "staged research requires exactly {RESEARCH_WINDOW_35M_CANDLE_COUNT} candles (256 warm-up + five calendar days scored)"
+            "staged research requires exactly {expected_window_len} {interval_minutes}m candles (256 warm-up + five calendar days scored)"
         ));
     }
     let stage_bounds = bounds;
@@ -512,6 +557,7 @@ pub fn run_staged_research_with_seed_winner_progress_in_dir(
     let stages = vec![stage1, stage2, stage3];
     let combined_long_short = optimize_combined_long_short(
         symbol,
+        interval_minutes,
         &window,
         config,
         &stages,
@@ -530,7 +576,7 @@ pub fn run_staged_research_with_seed_winner_progress_in_dir(
         config,
         window: StagedResearchWindow {
             symbol: symbol.into(),
-            interval_minutes: 30,
+            interval_minutes,
             candle_count: window.len(),
             start_ts,
             end_ts,
@@ -555,6 +601,7 @@ fn risk_adjusted_score(result: &BacktestResult) -> f64 {
 
 fn optimize_combined_long_short(
     symbol: &str,
+    interval_minutes: usize,
     window: &[Bar],
     config: StagedResearchConfig,
     stages: &[ResearchStageReport],
@@ -600,7 +647,7 @@ fn optimize_combined_long_short(
         };
         if let Ok(result) = crate::alternative_grid::run_combined_long_short_replay_range(
             symbol,
-            30,
+            interval_minutes,
             window,
             combined_params,
             config.capital,

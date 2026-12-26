@@ -145,7 +145,7 @@ details summary:hover{color:var(--text)}
 <div class="header">
   <div>
     <h1>Backtester / Strategy Finder</h1>
-    <p class="muted">Strict 5-day evaluation + warmup on frozen 30m snapshot. Promotes combined LONG + SHORT strategies.</p>
+    <p id="header-subtitle" class="muted">Strict 5-day evaluation + warmup across 5m / 15m / 30m snapshots. Promotes combined LONG + SHORT strategies.</p>
   </div>
   <div class="controls">
     <a href="http://127.0.0.1:8787/" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-size:13px;font-weight:600;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-alt)">Paper Trader (:8787) ↗</a>
@@ -264,11 +264,15 @@ function fmtTsUtc(ts){
   if(!isNum(ts))return '—';
   return new Date(ts*1000).toISOString().slice(0,16).replace('T',' ')+' UTC';
 }
-function renderResults(data){
+function renderResults(data,timeframeComparison){
   resultsEl.textContent=JSON.stringify(data,null,2);
   resultsSummary.innerHTML='';
   resultsTables.innerHTML='';
   if(!data||typeof data!=='object'||Array.isArray(data))return;
+  const subEl=document.getElementById('header-subtitle');
+  if(subEl&&data.window&&isNum(data.window.interval_minutes)){
+    subEl.textContent=`Strict 5-day evaluation + warmup on frozen ${data.window.interval_minutes}m snapshot (auto-selected from 5m / 15m / 30m). Promotes combined LONG + SHORT strategies.`;
+  }
   const addMetric=(label,val,cls='')=>{
     const d=document.createElement('div');
     d.className='metric';
@@ -322,6 +326,28 @@ function renderResults(data){
     wrap.appendChild(tw);
     resultsTables.appendChild(wrap);
   };
+
+  if(Array.isArray(timeframeComparison)&&timeframeComparison.length>0){
+    const tfRows=timeframeComparison.map(tf=>{
+      const wr=isNum(tf.win_rate)?tf.win_rate:null;
+      const ret=isNum(tf.total_return_pct)?tf.total_return_pct:null;
+      const dd=isNum(tf.max_drawdown)?tf.max_drawdown:null;
+      const score=isNum(tf.risk_adjusted_score)?tf.risk_adjusted_score:null;
+      const trades=isNum(tf.trades)?tf.trades:null;
+      return [
+        {text:isNum(tf.interval_minutes)?`${tf.interval_minutes}m`:'—'},
+        {text:tf.selected?'WINNER':'Evaluated',cls:tf.selected?'pos':''},
+        {text:wr!==null?wr.toFixed(1)+'%':'—',cls:'num'},
+        {text:ret!==null?(ret>=0?'+':'')+ret.toFixed(2)+'%':'—',cls:'num '+(ret>0?'pos':ret<0?'neg':'')},
+        {text:dd!==null?dd.toFixed(2)+'%':'—',cls:'num '+(dd>0?'neg':'')},
+        {text:score!==null?score.toFixed(3):'—',cls:'num'},
+        {text:trades!==null?String(trades):'—',cls:'num'},
+      ];
+    });
+    buildTable('Multi-Timeframe Comparison (5m vs 15m vs 30m)',[
+      {label:'Interval'},{label:'Selection'},{label:'Win Rate',num:true},{label:'Return %',num:true},{label:'Max DD %',num:true},{label:'Score',num:true},{label:'Trades',num:true}
+    ],tfRows);
+  }
 
   if(Array.isArray(data.stages)&&data.stages.length>0){
     const stageRows=data.stages.map(st=>{
@@ -487,20 +513,30 @@ async function refresh(){
       renderCandidateRunning(s);
     }else if(st==='complete'){
       if(s.run_id&&s.run_id===lastRenderedRunId)return;
-      const [x,cResp,aResp,hResp]=await Promise.all([fetch('/results'),fetch('/chart'),fetch('/analysis'),fetch('/history')]);
-      const data=await x.json();
+      const [lResp,cResp,aResp,hResp]=await Promise.all([fetch('/latest'),fetch('/chart'),fetch('/analysis'),fetch('/history')]);
+      let data=null;
+      let tfComparison=[];
+      if(lResp.ok){
+        const latest=await lResp.json();
+        data=latest&&latest.report?latest.report:latest;
+        if(latest&&Array.isArray(latest.timeframe_comparison))tfComparison=latest.timeframe_comparison;
+      }else{
+        const x=await fetch('/results');
+        data=await x.json();
+      }
       const chartData=cResp.ok?await cResp.json():null;
       const aData=aResp.ok?await aResp.json():null;
       const hData=hResp.ok?await hResp.json():null;
       const winningId=(chartData&&chartData.winning_candidate_id)||(aData&&aData.jepa_analysis&&aData.jepa_analysis.winning_candidate_id)||null;
       resultsCard.hidden=false;
-      renderResults(data);
+      renderResults(data,tfComparison);
       renderCandidateComplete(data,winningId);
-      const winTrades=(data.combined_long_short&&data.combined_long_short.result&&Array.isArray(data.combined_long_short.result.trades)&&data.combined_long_short.result.trades.length>0)
+      const winTrades=(data&&data.combined_long_short&&data.combined_long_short.result&&Array.isArray(data.combined_long_short.result.trades)&&data.combined_long_short.result.trades.length>0)
         ? data.combined_long_short.result.trades
         : extractWinningTrades(data,winningId);
+      const activeIv=(data&&data.window&&isNum(data.window.interval_minutes))?data.window.interval_minutes:null;
       if(chartData){
-        renderStrategyChart(chartData,winTrades);
+        renderStrategyChart(chartData,winTrades,activeIv);
       }
       renderEquityCurve(winTrades);
       if(aData){
@@ -530,13 +566,13 @@ function renderJepaAnalysis(aData){
   const j=aData.jepa_analysis;
   const imp=j.learned_improvement;
   const impHtml=imp
-    ?`<div class="metric"><div class="metric-label">Learned Improvement (${esc(imp.target_regime)})</div><div class="metric-value">${esc(imp.reason)} — Stop ${(imp.suggested_stop_loss_pct*100).toFixed(2)}%, ATR x${imp.suggested_atr_multiplier.toFixed(2)}, Trail ${(imp.suggested_trailing_stop_pct*100).toFixed(2)}%</div></div>`
+    ?`<div class="metric"><div class="metric-label">Learned Improvement (${esc(imp.target_regime)})</div><div class="metric-value">${esc(imp.reason)} — Stop ${isNum(imp.suggested_stop_loss_pct)?(imp.suggested_stop_loss_pct*100).toFixed(2)+'%':'—'}, ATR x${isNum(imp.suggested_atr_multiplier)?imp.suggested_atr_multiplier.toFixed(2):'—'}, Trail ${isNum(imp.suggested_trailing_stop_pct)?(imp.suggested_trailing_stop_pct*100).toFixed(2)+'%':'—'}</div></div>`
     :`<div class="metric"><div class="metric-label">Learned Improvement</div><div class="metric-value pos">No net-losing regime detected</div></div>`;
-  const rows=(j.regime_performance||[]).map(r=>`<tr><td>${esc(r.regime)}</td><td>${r.trade_count}</td><td>${r.win_rate_pct.toFixed(1)}%</td><td class="${r.net_pnl>=0?'pos':'neg'}">${r.net_pnl.toFixed(2)}</td><td>${r.avg_prediction_error.toFixed(2)}</td></tr>`).join('');
+  const rows=(j.regime_performance||[]).map(r=>`<tr><td>${esc(r.regime)}</td><td>${r.trade_count??0}</td><td>${isNum(r.win_rate_pct)?r.win_rate_pct.toFixed(1)+'%':'—'}</td><td class="${isNum(r.net_pnl)&&r.net_pnl>=0?'pos':'neg'}">${isNum(r.net_pnl)?r.net_pnl.toFixed(2):'—'}</td><td>${isNum(r.avg_prediction_error)?r.avg_prediction_error.toFixed(2):'—'}</td></tr>`).join('');
   body.innerHTML=`
     <div class="grid">
       <div class="metric"><div class="metric-label">Summary</div><div class="metric-value">${esc(j.summary)}</div></div>
-      <div class="metric"><div class="metric-label">Mean / Max Pred Error</div><div class="metric-value">${j.mean_prediction_error.toFixed(2)} / ${j.max_prediction_error.toFixed(2)}</div></div>
+      <div class="metric"><div class="metric-label">Mean / Max Pred Error</div><div class="metric-value">${isNum(j.mean_prediction_error)?j.mean_prediction_error.toFixed(2):'—'} / ${isNum(j.max_prediction_error)?j.max_prediction_error.toFixed(2):'—'}</div></div>
       <div class="metric"><div class="metric-label">Strategy Bag Entries</div><div class="metric-value">${aData.strategy_bag_count??0}</div></div>
       ${impHtml}
     </div>
@@ -635,7 +671,7 @@ function renderEquityCurve(trades){
   ctx.fillText(maxV.toFixed(2),padL+plotW+6,padT+10);
   ctx.fillText(minV.toFixed(2),padL+plotW+6,padT+plotH);
 }
-function renderStrategyChart(chartData,trades){
+function renderStrategyChart(chartData,trades,intervalMinutes){
   const card=document.getElementById('chart-card');
   const canvas=document.getElementById('strategy-chart');
   const legend=document.getElementById('chart-legend');
@@ -673,6 +709,7 @@ function renderStrategyChart(chartData,trades){
     }
   }
   legend.innerHTML=`
+    ${isNum(intervalMinutes)?`<span style="color:var(--text);font-weight:600">${esc(intervalMinutes)}m</span>`:''}
     <span><i class="swatch" style="background:#60a5fa"></i>EMA ${esc(chartData.fast_period)} (Fast)</span>
     <span><i class="swatch" style="background:#fbbf24"></i>EMA ${esc(chartData.slow_period)} (Slow)</span>
     <span><span style="color:#34d399">&#9650;</span> LONG</span>
@@ -816,9 +853,12 @@ function drawStrategyChart(){
 
   let minP=Infinity,maxP=-Infinity;
   for(const c of candles){
-    minP=Math.min(minP,c.l,c.ema_fast,c.ema_slow);
-    maxP=Math.max(maxP,c.h,c.ema_fast,c.ema_slow);
+    if(isNum(c.l))minP=Math.min(minP,c.l);
+    if(isNum(c.h))maxP=Math.max(maxP,c.h);
+    if(isNum(c.ema_fast)){minP=Math.min(minP,c.ema_fast);maxP=Math.max(maxP,c.ema_fast);}
+    if(isNum(c.ema_slow)){minP=Math.min(minP,c.ema_slow);maxP=Math.max(maxP,c.ema_slow);}
   }
+  if(!Number.isFinite(minP)||!Number.isFinite(maxP))return;
   const span=Math.max(1e-6,maxP-minP);
   minP-=span*0.06;maxP+=span*0.06;
   const yOf=p=>padT+((maxP-p)/(maxP-minP))*plotH;
@@ -944,7 +984,9 @@ function drawStrategyChart(){
     ctx.beginPath();ctx.moveTo(padL,y);ctx.lineTo(padL+plotW,y);ctx.stroke();
     ctx.setLineDash([]);
     const d=new Date(c.ts*1000).toISOString().slice(0,16).replace('T',' ');
-    const txt=`${d} | O:${c.o.toFixed(1)} H:${c.h.toFixed(1)} L:${c.l.toFixed(1)} C:${c.c.toFixed(1)} | EMA${fastPeriod}:${c.ema_fast.toFixed(1)} EMA${slowPeriod}:${c.ema_slow.toFixed(1)}`;
+    const fTxt=isNum(c.ema_fast)?c.ema_fast.toFixed(1):'--';
+    const sTxt=isNum(c.ema_slow)?c.ema_slow.toFixed(1):'--';
+    const txt=`${d} | O:${c.o.toFixed(1)} H:${c.h.toFixed(1)} L:${c.l.toFixed(1)} C:${c.c.toFixed(1)} | EMA${fastPeriod}:${fTxt} EMA${slowPeriod}:${sTxt}`;
     const scrollX=btWrap?btWrap.scrollLeft:0;
     const tipX=scrollX+padL+4;
     const tipW=Math.min((btWrap?btWrap.clientWidth:plotW)-16,ctx.measureText(txt).width+16);

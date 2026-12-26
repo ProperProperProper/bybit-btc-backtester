@@ -371,10 +371,21 @@ pub fn inspect_five_minute_source(
     if sorted.iter().any(|ts| ts.rem_euclid(60) != 0) {
         misaligned = true;
     }
+    const MAX_MISSING_MINUTES: usize = 10_000;
     for pair in sorted.windows(2) {
-        if pair[1] > pair[0] + 60 {
-            for ts in ((pair[0] + 60)..pair[1]).step_by(60) {
+        if let Some(next_ts) = pair[0].checked_add(60)
+            && pair[1] > next_ts
+        {
+            let mut ts = next_ts;
+            while ts < pair[1] && missing.len() < MAX_MISSING_MINUTES {
                 missing.push(ts);
+                match ts.checked_add(60) {
+                    Some(next) => ts = next,
+                    None => break,
+                }
+            }
+            if missing.len() >= MAX_MISSING_MINUTES {
+                break;
             }
         }
     }

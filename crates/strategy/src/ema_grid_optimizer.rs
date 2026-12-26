@@ -193,23 +193,47 @@ pub struct EmaGridOptimizationResult {
     pub evaluations: Vec<EmaGridCandidateEvaluation>,
 }
 
-/// Returns exactly the latest five days of completed 35-minute candles. Input
-/// must already be the completed 35m view used by the backtester; no padding,
-/// resampling, or older warm-up bars are silently included.
-pub fn exact_trailing_five_day_35m(candles: &[Bar]) -> Result<Vec<Bar>, String> {
-    if candles.len() < RESEARCH_WINDOW_35M_CANDLE_COUNT {
+pub fn research_window_candle_count_for_interval(interval_minutes: usize) -> Result<usize, String> {
+    if !matches!(interval_minutes, 5 | 15 | 30) {
         return Err(format!(
-            "need at least {RESEARCH_WINDOW_35M_CANDLE_COUNT} completed 35m candles (256 warm-up + {FIVE_DAY_35M_CANDLE_COUNT} scored five-day candles), got {}",
+            "unsupported strategy interval_minutes: {interval_minutes} (expected 5, 15, or 30)"
+        ));
+    }
+    let campaign_bars = (5 * 24 * 60) / interval_minutes;
+    Ok(256 + campaign_bars)
+}
+
+/// Returns exactly 256 warm-up bars plus five days of completed candles for
+/// `interval_minutes` (5, 15, or 30).
+pub fn exact_trailing_five_day_for_interval(
+    candles: &[Bar],
+    interval_minutes: usize,
+) -> Result<Vec<Bar>, String> {
+    let required = research_window_candle_count_for_interval(interval_minutes)?;
+    let campaign_bars = required - 256;
+    let step_secs = (interval_minutes as i64) * 60;
+    if candles.len() < required {
+        return Err(format!(
+            "need at least {required} completed {interval_minutes}m candles (256 warm-up + {campaign_bars} scored five-day candles), got {}",
             candles.len()
         ));
     }
     if candles.windows(2).any(|pair| {
-        pair[1].ts - pair[0].ts != THIRTY_FIVE_MINUTES_SECONDS || !valid_completed_bar(&pair[0])
+        pair[1].ts - pair[0].ts != step_secs || !valid_completed_bar(&pair[0])
     }) || candles.last().is_some_and(|bar| !valid_completed_bar(bar))
     {
-        return Err("completed 30m candles must be finite, sorted, and gap-free".into());
+        return Err(format!(
+            "completed {interval_minutes}m candles must be finite, sorted, and gap-free"
+        ));
     }
-    Ok(candles[candles.len() - RESEARCH_WINDOW_35M_CANDLE_COUNT..].to_vec())
+    Ok(candles[candles.len() - required..].to_vec())
+}
+
+/// Returns exactly the latest five days of completed 30-minute candles. Input
+/// must already be the completed 30m view used by the backtester; no padding,
+/// resampling, or older warm-up bars are silently included.
+pub fn exact_trailing_five_day_35m(candles: &[Bar]) -> Result<Vec<Bar>, String> {
+    exact_trailing_five_day_for_interval(candles, 30)
 }
 
 fn valid_completed_bar(bar: &Bar) -> bool {

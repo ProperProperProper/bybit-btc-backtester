@@ -51,9 +51,39 @@ pub const EXECUTION_COMMISSION: f64 = 0.0;
 /// BTCUSDT perpetual quantity increment used by paper and replay sizing.
 pub const EXECUTION_QTY_STEP: f64 = 0.001;
 pub const MAX_CONCURRENT_POSITIONS: usize = 1;
-/// Canonical production strategy interval. Bybit supplies native 30-minute candles.
+/// Canonical production strategy interval. Bybit supplies native 5m, 15m, and 30m candles.
 pub const PRODUCTION_STRATEGY_INTERVAL_MINUTES: usize = 30;
 pub const PRODUCTION_STRATEGY_TIMEFRAME: tr_core::Timeframe = tr_core::Timeframe::M30;
+pub const SUPPORTED_STRATEGY_TIMEFRAMES: [tr_core::Timeframe; 3] = [
+    tr_core::Timeframe::M5,
+    tr_core::Timeframe::M15,
+    tr_core::Timeframe::M30,
+];
+
+pub fn is_supported_strategy_timeframe(tf: tr_core::Timeframe) -> bool {
+    matches!(
+        tf,
+        tr_core::Timeframe::M5 | tr_core::Timeframe::M15 | tr_core::Timeframe::M30
+    )
+}
+
+pub fn bybit_kline_interval_str(tf: tr_core::Timeframe) -> Result<&'static str> {
+    match tf {
+        tr_core::Timeframe::M5 => Ok("5"),
+        tr_core::Timeframe::M15 => Ok("15"),
+        tr_core::Timeframe::M30 => Ok("30"),
+        other => bail!("unsupported Bybit strategy timeframe: {other}"),
+    }
+}
+
+pub fn required_bars_for_timeframe(tf: tr_core::Timeframe) -> Result<usize> {
+    ensure!(
+        is_supported_strategy_timeframe(tf),
+        "unsupported Bybit strategy timeframe: {tf}"
+    );
+    let campaign_bars = (TESTING_WINDOW_SECONDS / tf.seconds()) as usize;
+    Ok(WARMUP_FIVE_MINUTE_BARS + campaign_bars)
+}
 pub const MAKER_FEE_RATE: f64 = 0.0002;
 pub const TAKER_FEE_RATE: f64 = 0.00055;
 pub const BYBIT_PUBLIC_WS: &str = "wss://stream.bybit.com/v5/public/linear";
@@ -131,16 +161,23 @@ pub fn calculate_bybit_execution_fee(notional: f64, is_maker: bool) -> f64 {
         }
 }
 
-fn ensure_contiguous_5m(bars: &[Bar]) -> Result<()> {
+fn ensure_contiguous_for_tf(bars: &[Bar], tf: tr_core::Timeframe) -> Result<()> {
+    let step = tf.seconds();
     for pair in bars.windows(2) {
         ensure!(
-            pair[1].ts - pair[0].ts == 1_800,
-            "Bybit 30m candle gap: {} to {}",
+            pair[1].ts - pair[0].ts == step,
+            "Bybit {} candle gap: {} to {}",
+            tf.label(),
             pair[0].ts,
             pair[1].ts
         );
     }
     Ok(())
+}
+
+#[allow(dead_code)]
+fn ensure_contiguous_5m(bars: &[Bar]) -> Result<()> {
+    ensure_contiguous_for_tf(bars, tr_core::Timeframe::M30)
 }
 
 /// A real Bybit execution fill returned by the authenticated execution-history
@@ -468,6 +505,7 @@ pub struct BybitClient {
 #[derive(Debug, Clone)]
 pub enum BybitWsEvent {
     Kline {
+        tf: tr_core::Timeframe,
         bar: Bar,
         confirm: bool,
     },
@@ -1201,16 +1239,19 @@ impl BybitClient {
             .await
     }
 
-    /// Fetches Bybit v5 linear 5m klines. The API returns newest first; this returns ascending bars.
-    /// All other strategy intervals are local resamples of this compliant native feed.
-    pub async fn fetch_5m_candles(
+    /// Fetches Bybit v5 linear klines for a supported strategy timeframe (5m, 15m, 30m).
+    /// The API returns newest first; this returns ascending bars.
+    pub async fn fetch_candles_for_tf(
         &self,
         symbol: &str,
+        tf: tr_core::Timeframe,
         start_ms: i64,
         end_ms: i64,
         limit: usize,
     ) -> Result<Vec<Bar>> {
         validate_symbol(symbol)?;
+        let interval = bybit_kline_interval_str(tf)?;
+        let step_ms = tf.seconds() * 1_000;
         ensure!(
             start_ms >= 0 && end_ms >= start_ms,
             "invalid Bybit kline time range"
@@ -1231,7 +1272,7 @@ impl BybitClient {
             .query(&[
                 ("category", BYBIT_CATEGORY),
                 ("symbol", BYBIT_SYMBOL),
-                ("interval", "30"),
+                ("interval", interval),
                 ("start", &start_ms.to_string()),
                 ("end", &end_ms.to_string()),
                 ("limit", &limit.to_string()),
@@ -1289,8 +1330,9 @@ impl BybitClient {
             let volume = values[5].parse::<f64>().context("invalid volume")?;
             ensure!(ts_ms > 0, "invalid Bybit kline timestamp");
             ensure!(
-                ts_ms % 1_800_000 == 0,
-                "unaligned Bybit 30m kline timestamp"
+                ts_ms % step_ms == 0,
+                "unaligned Bybit {} kline timestamp",
+                tf.label()
             );
             ensure!(
                 [open, high, low, close, volume]
@@ -1323,33 +1365,61 @@ impl BybitClient {
         Ok(bars)
     }
 
-    pub async fn fetch_trailing_5m_candles(&self) -> Result<Vec<Bar>> {
-        self.fetch_recent_5m_candles(REQUIRED_FIVE_MINUTE_BARS)
+    /// Backwards-compatible 30m wrapper.
+    pub async fn fetch_5m_candles(
+        &self,
+        symbol: &str,
+        start_ms: i64,
+        end_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<Bar>> {
+        self.fetch_candles_for_tf(symbol, tr_core::Timeframe::M30, start_ms, end_ms, limit)
             .await
     }
 
-    /// Fetches a recent 30m window using Bybit's maximum 1,000-row pages.
+    pub async fn fetch_trailing_candles_for_tf(&self, tf: tr_core::Timeframe) -> Result<Vec<Bar>> {
+        let required = required_bars_for_timeframe(tf)?;
+        self.fetch_recent_candles_for_tf(tf, required).await
+    }
+
+    pub async fn fetch_trailing_5m_candles(&self) -> Result<Vec<Bar>> {
+        self.fetch_trailing_candles_for_tf(tr_core::Timeframe::M30)
+            .await
+    }
+
+    /// Fetches a recent window for `tf` (5m, 15m, or 30m) using Bybit's maximum 1,000-row pages.
     /// Requests larger than 1,000 bars are split into REST pages and merged.
-    pub async fn fetch_recent_5m_candles(&self, requested: usize) -> Result<Vec<Bar>> {
-        // Anchor both bounds to the 30m clock. Using the current unaligned
-        // Unix timestamp drops the first aligned candle at the lower bound.
-        let end = chrono::Utc::now().timestamp().div_euclid(1_800) * 1_800;
-        // Request a repair margin so a small REST-side hole does not leave the
-        // exact research window short. Callers may trim the returned tail to
-        // their required size after continuity validation.
+    pub async fn fetch_recent_candles_for_tf(
+        &self,
+        tf: tr_core::Timeframe,
+        requested: usize,
+    ) -> Result<Vec<Bar>> {
+        ensure!(
+            is_supported_strategy_timeframe(tf),
+            "unsupported Bybit strategy timeframe: {tf}"
+        );
+        let step = tf.seconds();
+        // Anchor both bounds to the timeframe clock.
+        let end = chrono::Utc::now().timestamp().div_euclid(step) * step;
         let requested = requested.saturating_add(16).clamp(1, 100_000);
-        let start = end - requested as i64 * 1_800;
+        let start = end - requested as i64 * step;
         let mut cursor = start;
         let mut all: Vec<Bar> = Vec::with_capacity(requested);
         while cursor < end {
-            let remaining = ((end - cursor) / 1_800 + 1).max(1) as usize;
+            let remaining = ((end - cursor) / step + 1).max(1) as usize;
             let page_limit = remaining.min(BYBIT_KLINE_MAX_LIMIT);
-            let page_end = (cursor + page_limit as i64 * 1_800 - 1_800).min(end);
+            let page_end = (cursor + page_limit as i64 * step - step).min(end);
             let mut page = None;
             let mut last_err = None;
             for attempt in 0..3 {
                 match self
-                    .fetch_5m_candles(BYBIT_SYMBOL, cursor * 1000, page_end * 1000, page_limit)
+                    .fetch_candles_for_tf(
+                        BYBIT_SYMBOL,
+                        tf,
+                        cursor * 1000,
+                        page_end * 1000,
+                        page_limit,
+                    )
                     .await
                 {
                     Ok(bars) => {
@@ -1387,7 +1457,7 @@ impl BybitClient {
             let previous_cursor = cursor;
             let page_first = page.first().map(|b| b.ts).unwrap_or(previous_cursor);
             let page_last = page.last().map(|b| b.ts).unwrap_or(previous_cursor);
-            if page_last < previous_cursor || page_last + 1_800 <= previous_cursor {
+            if page_last < previous_cursor || page_last + step <= previous_cursor {
                 bail!(
                     "Bybit kline page made no forward progress: cursor={previous_cursor}, first={page_first}, last={page_last}"
                 );
@@ -1401,13 +1471,10 @@ impl BybitClient {
                 self.kline_telemetry.write().await.duplicate_bars += duplicates as u64;
                 self.kline_telemetry.write().await.overlapping_bars += duplicates as u64;
             }
-            cursor = page_last + 1_800;
+            cursor = page_last + step;
             all.extend(page);
         }
         all.sort_by_key(|b| b.ts);
-        // Keep the later page's value when a page boundary overlaps. Bybit
-        // can return an updated candle in the overlap; retaining the first
-        // row would silently resurrect the older OHLCV snapshot.
         let mut merged: Vec<Bar> = Vec::with_capacity(all.len());
         for bar in all {
             if let Some(previous) = merged.last_mut()
@@ -1419,44 +1486,43 @@ impl BybitClient {
             }
         }
         let mut all = merged;
-        // Bybit may include the current, still-forming 30m bucket. Do not let
-        // a partial source bar reach the research cache.
-        all.retain(|b| b.ts >= start && b.ts + 1_800 <= end);
-        // Repair only a bounded number of single-row holes from the exchange;
-        // never interpolate market data and never turn an unbounded outage into
-        // a successful snapshot.
+        all.retain(|b| b.ts >= start && b.ts + step <= end);
         for _ in 0..8 {
             let missing = all
                 .windows(2)
-                .find_map(|pair| (pair[1].ts - pair[0].ts > 1_800).then_some(pair[0].ts + 1_800));
+                .find_map(|pair| (pair[1].ts - pair[0].ts > step).then_some(pair[0].ts + step));
             let Some(missing_ts) = missing else { break };
             let repaired = self
-                .fetch_5m_candles(BYBIT_SYMBOL, missing_ts * 1000, missing_ts * 1000, 1)
+                .fetch_candles_for_tf(BYBIT_SYMBOL, tf, missing_ts * 1000, missing_ts * 1000, 1)
                 .await?;
             if repaired.len() != 1 || repaired[0].ts != missing_ts {
-                bail!("bounded Bybit 30m gap repair failed at {missing_ts}");
+                bail!("bounded Bybit {} gap repair failed at {missing_ts}", tf.label());
             }
             all.push(repaired[0]);
             all.sort_by_key(|b| b.ts);
         }
-        ensure_contiguous_5m(&all)?;
+        ensure_contiguous_for_tf(&all, tf)?;
         let latest_ts = all.last().map(|b| b.ts).ok_or_else(|| {
-            anyhow::anyhow!("Bybit 30m candle history returned no completed bars")
+            anyhow::anyhow!("Bybit {} candle history returned no completed bars", tf.label())
         })?;
         ensure!(
-            latest_ts >= end - 3_600,
-            "Bybit 30m candle history truncated at {latest_ts} before target end {end}"
+            latest_ts >= end - 2 * step,
+            "Bybit {} candle history truncated at {latest_ts} before target end {end}",
+            tf.label()
         );
         Ok(all)
     }
 
+    pub async fn fetch_recent_5m_candles(&self, requested: usize) -> Result<Vec<Bar>> {
+        self.fetch_recent_candles_for_tf(tr_core::Timeframe::M30, requested)
+            .await
+    }
+
     /// Runs the potentially long paginated market-data operation on a
-    /// dedicated blocking-pool worker.  Dropping a Tokio future is only
-    /// cooperative; this boundary ensures a stalled resolver/socket/page
-    /// cannot retain the paper scheduler's executor thread.  The worker is
-    /// deliberately detached on timeout and all callers fail closed.
-    pub async fn fetch_recent_5m_candles_hard_timeout(
+    /// dedicated blocking-pool worker.
+    pub async fn fetch_recent_candles_for_tf_hard_timeout(
         &self,
+        tf: tr_core::Timeframe,
         requested: usize,
         timeout: Duration,
     ) -> Result<Vec<Bar>> {
@@ -1466,13 +1532,22 @@ impl BybitClient {
                 .enable_all()
                 .build()
                 .map_err(|error| anyhow::anyhow!("market-data runtime failed: {error}"))?;
-            runtime.block_on(client.fetch_recent_5m_candles(requested))
+            runtime.block_on(client.fetch_recent_candles_for_tf(tf, requested))
         });
         match tokio::time::timeout(timeout, join).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => bail!("market-data worker failed: {error}"),
             Err(_) => bail!("market-data worker timed out after {}s", timeout.as_secs()),
         }
+    }
+
+    pub async fn fetch_recent_5m_candles_hard_timeout(
+        &self,
+        requested: usize,
+        timeout: Duration,
+    ) -> Result<Vec<Bar>> {
+        self.fetch_recent_candles_for_tf_hard_timeout(tr_core::Timeframe::M30, requested, timeout)
+            .await
     }
 
     /// Fetches Bybit's persisted funding settlements for the requested window.
@@ -1648,7 +1723,7 @@ impl BybitClient {
                     backoff = Duration::from_secs(1);
                     if let Err(error) = ws
                         .send(Message::Text(
-                            serde_json::json!({"op":"subscribe","args":["kline.30.BTCUSDT","tickers.BTCUSDT"]})
+                            serde_json::json!({"op":"subscribe","args":["kline.5.BTCUSDT","kline.15.BTCUSDT","kline.30.BTCUSDT","tickers.BTCUSDT"]})
                                 .to_string()
                                 .into(),
                         ))
@@ -1952,10 +2027,10 @@ async fn connect_bybit_websocket(
 
 fn persist_ws_event(cache: &mut BarCache, event: &BybitWsEvent) -> Result<()> {
     match event {
-        BybitWsEvent::Kline { bar, confirm } => {
+        BybitWsEvent::Kline { tf, bar, confirm } => {
             if *confirm {
                 cache
-                    .store_bybit_btc_5m(&[*bar])
+                    .store_bybit_btc_for_tf(*tf, &[*bar])
                     .and_then(|_| serde_json::to_string(bar).map_err(Into::into))
                     .and_then(|payload| cache.store_market_event("kline", bar.ts, &payload))
             } else {
@@ -2009,7 +2084,13 @@ fn parse_public_event_with_bbo(
     let v: Value = serde_json::from_str(text).ok()?;
     let topic = v["topic"].as_str()?;
     let data = &v["data"];
-    if topic == "kline.30.BTCUSDT" {
+    let kline_tf = match topic {
+        "kline.5.BTCUSDT" => Some(tr_core::Timeframe::M5),
+        "kline.15.BTCUSDT" => Some(tr_core::Timeframe::M15),
+        "kline.30.BTCUSDT" => Some(tr_core::Timeframe::M30),
+        _ => None,
+    };
+    if let Some(tf) = kline_tf {
         let k = data.as_array()?.first()?;
         let open = k["open"]
             .as_str()?
@@ -2040,11 +2121,13 @@ fn parse_public_event_with_bbo(
             return None;
         }
         let start = k["start"].as_i64()?;
-        if start <= 0 || start % 1_800_000 != 0 {
+        let step_ms = tf.seconds() * 1_000;
+        if start <= 0 || start % step_ms != 0 {
             return None;
         }
         let confirm = k["confirm"].as_bool().unwrap_or(false);
         return Some(BybitWsEvent::Kline {
+            tf,
             bar: Bar::new(start / 1000, open, high, low, close, volume),
             confirm,
         });

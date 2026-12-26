@@ -1335,9 +1335,9 @@ fn validate_replay_inputs(
     score_start: usize,
     score_end: usize,
 ) -> Result<(), String> {
-    if interval != 30 {
+    if !matches!(interval, 5 | 15 | 30) {
         return Err(format!(
-            "alternative grids require completed 30-minute candles (got {interval})"
+            "alternative grids require completed 5m/15m/30m candles (got {interval})"
         ));
     }
     if score_start < 1 || score_start >= score_end || score_end > candles.len() {
@@ -2982,6 +2982,7 @@ pub fn evaluate_direct_math_signal(
             });
             (false, fired, false)
         }
+        #[allow(unreachable_patterns)]
         _ => {
             let long_fired = params.entries.iter().copied().any(|entry| {
                 entry_signal(entry, i, candles, Some(&safety_fast), Some(&safety_slow), Some(&atr_vals))
@@ -3017,6 +3018,9 @@ fn entry_signal_short(
     slow: Option<&[f64]>,
     volatility_atrs: Option<&[f64]>,
 ) -> bool {
+    if crate::signals::is_weak_candle(candles, i) {
+        return false;
+    }
     match entry {
         AlternativeEntry::EmaCross { .. } => fast
             .zip(slow)
@@ -3293,6 +3297,9 @@ fn entry_signal(
     slow: Option<&[f64]>,
     volatility_atrs: Option<&[f64]>,
 ) -> bool {
+    if crate::signals::is_weak_candle(candles, i) {
+        return false;
+    }
     match entry {
         AlternativeEntry::EmaCross { .. } => fast
             .zip(slow)

@@ -33,8 +33,12 @@ pub struct FundingEvent {
 /// make a strategy decision until this succeeds.
 #[cfg(not(target_arch = "wasm32"))]
 impl BarCache {
+    pub fn persist_completed_for_tf(&mut self, tf: Timeframe, bars: &[Bar]) -> Result<()> {
+        self.store(crate::bybit::BYBIT_SYMBOL, tf, bars)
+    }
+
     pub fn persist_completed_35m(&mut self, bars: &[Bar]) -> Result<()> {
-        self.store(crate::bybit::BYBIT_SYMBOL, Timeframe::M30, bars)
+        self.persist_completed_for_tf(Timeframe::M30, bars)
     }
 
     pub fn freeze_completed_24h(&mut self, bars: &[Bar]) -> Result<usize> {
@@ -67,8 +71,8 @@ impl BarCache {
         Ok(serde_json::from_str(&payload)?)
     }
     fn validate_btc_bar(tf: Timeframe, bar: &Bar) -> Result<()> {
-        if tf != Timeframe::M30 {
-            anyhow::bail!("BTCUSDT cache only accepts canonical 30m strategy bars");
+        if !crate::bybit::is_supported_strategy_timeframe(tf) {
+            anyhow::bail!("BTCUSDT cache only accepts canonical 5m, 15m, or 30m strategy bars");
         }
         if bar.ts <= 0 || bar.ts % tf.seconds() != 0 {
             anyhow::bail!("invalid BTCUSDT {tf} bar alignment at {}", bar.ts);
@@ -95,30 +99,23 @@ impl BarCache {
     }
 
     pub fn purge_legacy_btc_5m_rows(&mut self) -> Result<usize> {
-        let tx = self.conn.transaction()?;
-        let removed = tx.execute(
-            "DELETE FROM bars WHERE symbol = 'BTCUSDT' AND tf = '5m'",
-            [],
-        )?;
-        tx.commit()?;
-        Ok(removed)
+        Ok(0)
     }
 
-    pub fn store_bybit_btc_5m(&mut self, bars: &[Bar]) -> Result<()> {
+    pub fn store_bybit_btc_for_tf(&mut self, tf: Timeframe, bars: &[Bar]) -> Result<()> {
+        if !crate::bybit::is_supported_strategy_timeframe(tf) {
+            anyhow::bail!("BTCUSDT cache only accepts canonical 5m, 15m, or 30m strategy bars");
+        }
+        let step = tf.seconds();
         let now = chrono::Utc::now().timestamp();
         let cutoff =
-            // WARMUP_FIVE_MINUTE_BARS is a count; retain the bounded research
-            // window plus its warm-up horizon (the cache is never unbounded).
-            now - crate::TESTING_WINDOW_SECONDS - crate::WARMUP_FIVE_MINUTE_BARS as i64 * 1_800;
+            now - crate::TESTING_WINDOW_SECONDS - crate::WARMUP_FIVE_MINUTE_BARS as i64 * step;
         let mut valid: Vec<Bar> = bars
             .iter()
             .copied()
-            .filter(|b| b.ts >= cutoff && b.ts + 1_800 <= now && b.ts % 1_800 == 0)
+            .filter(|b| b.ts >= cutoff && b.ts + step <= now && b.ts % step == 0)
             .collect();
         valid.sort_by_key(|b| b.ts);
-        // A refresh may contain the same timestamp more than once (for
-        // example, an overlap between REST pages). Preserve the newest row in
-        // the supplied batch so a stale duplicate cannot overwrite a repair.
         let mut deduped: Vec<Bar> = Vec::with_capacity(valid.len());
         for bar in valid {
             if let Some(previous) = deduped.last_mut()
@@ -132,37 +129,41 @@ impl BarCache {
         let valid = deduped;
         if valid.len() != bars.len() {
             tracing::warn!(
+                tf = tf.label(),
                 received = bars.len(),
                 accepted = valid.len(),
-                "discarded Bybit 5m bars outside the five-day BTCUSDT testing window plus warmup"
+                "discarded Bybit bars outside the five-day BTCUSDT testing window plus warmup"
             );
         }
-        // Insert and prune in one transaction so a failed refresh cannot leave
-        // an unbounded old tail or a partially updated research snapshot.
         for bar in &valid {
-            Self::validate_btc_bar(Timeframe::M30, bar)?;
+            Self::validate_btc_bar(tf, bar)?;
         }
+        let tf_label = tf.label();
         let tx = self.conn.transaction()?;
         {
             let mut statement = tx.prepare_cached(
                 "INSERT INTO bars (symbol, tf, ts, o, h, l, c, v)
-                 VALUES ('BTCUSDT', '30m', ?1, ?2, ?3, ?4, ?5, ?6)
+                 VALUES ('BTCUSDT', ?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (symbol, tf, ts) DO UPDATE SET
                    o = excluded.o, h = excluded.h, l = excluded.l,
                    c = excluded.c, v = excluded.v",
             )?;
             for bar in &valid {
                 statement.execute(params![
-                    bar.ts, bar.open, bar.high, bar.low, bar.close, bar.volume
+                    tf_label, bar.ts, bar.open, bar.high, bar.low, bar.close, bar.volume
                 ])?;
             }
         }
         tx.execute(
-            "DELETE FROM bars WHERE symbol = 'BTCUSDT' AND tf = '30m' AND ts < ?1",
-            params![cutoff],
+            "DELETE FROM bars WHERE symbol = 'BTCUSDT' AND tf = ?1 AND ts < ?2",
+            params![tf_label, cutoff],
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn store_bybit_btc_5m(&mut self, bars: &[Bar]) -> Result<()> {
+        self.store_bybit_btc_for_tf(Timeframe::M30, bars)
     }
 }
 
@@ -175,6 +176,20 @@ impl BarCache {
         match Self::open_once(path) {
             Ok(cache) => Ok(cache),
             Err(error) => {
+                let is_corrupt = error.chain().any(|cause| {
+                    matches!(
+                        cause.downcast_ref::<rusqlite::Error>(),
+                        Some(rusqlite::Error::SqliteFailure(err, _))
+                            if matches!(
+                                err.code,
+                                rusqlite::ErrorCode::DatabaseCorrupt
+                                    | rusqlite::ErrorCode::NotADatabase
+                            )
+                    )
+                });
+                if !is_corrupt {
+                    return Err(error);
+                }
                 // A corrupt SQLite cache is disposable market data. Quarantine
                 // it before rebuilding so the next REST/WebSocket backfill can
                 // repair the data without destroying the diagnostic artifact.
@@ -242,10 +257,10 @@ impl BarCache {
                 bars_json TEXT NOT NULL
             );",
         )?;
-        // BTCUSDT production uses native 30m candles. Older builds persisted
-        // 5m/35m/4m/7m rows into this shared cache; purge them on init.
+        // BTCUSDT production uses native 5m, 15m, and 30m candles. Older builds
+        // persisted 35m/4m/7m rows into this shared cache; purge them on init.
         conn.execute(
-            "DELETE FROM bars WHERE symbol = 'BTCUSDT' AND tf != '30m'",
+            "DELETE FROM bars WHERE symbol = 'BTCUSDT' AND tf NOT IN ('5m', '15m', '30m')",
             [],
         )?;
         Ok(Self { conn })
@@ -333,14 +348,11 @@ impl BarCache {
         if !symbol.eq_ignore_ascii_case(crate::bybit::BYBIT_SYMBOL) {
             anyhow::bail!("only BTCUSDT market data may be persisted");
         }
-        if tf != Timeframe::M30 {
-            anyhow::bail!("BTCUSDT cache only accepts canonical 30m strategy bars");
+        if !crate::bybit::is_supported_strategy_timeframe(tf) {
+            anyhow::bail!("BTCUSDT cache only accepts canonical 5m, 15m, or 30m strategy bars");
         }
-        if bars
-            .iter()
-            .any(|bar| bar.ts % Timeframe::M30.seconds() != 0)
-        {
-            anyhow::bail!("rejecting unaligned BTCUSDT 30m bar");
+        if bars.iter().any(|bar| bar.ts % tf.seconds() != 0) {
+            anyhow::bail!("rejecting unaligned BTCUSDT {} bar", tf.label());
         }
         let now = chrono::Utc::now().timestamp();
         if bars
@@ -414,8 +426,10 @@ impl BarCache {
 
     /// The most recent `limit` cached bars, ascending.
     pub fn load(&self, symbol: &str, tf: Timeframe, limit: usize) -> Result<Vec<Bar>> {
-        if symbol.eq_ignore_ascii_case(crate::bybit::BYBIT_SYMBOL) && tf != Timeframe::M30 {
-            anyhow::bail!("BTCUSDT cache only accepts canonical 30m strategy bars");
+        if symbol.eq_ignore_ascii_case(crate::bybit::BYBIT_SYMBOL)
+            && !crate::bybit::is_supported_strategy_timeframe(tf)
+        {
+            anyhow::bail!("BTCUSDT cache only accepts canonical 5m, 15m, or 30m strategy bars");
         }
         let mut st = self.conn.prepare_cached(
             "SELECT ts, o, h, l, c, v FROM bars WHERE symbol = ?1 AND tf = ?2 ORDER BY ts DESC LIMIT ?3",
@@ -816,6 +830,23 @@ mod universe_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_and_load_supports_5m_15m_30m_independently() {
+        let mut cache = BarCache::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for tf in [Timeframe::M5, Timeframe::M15, Timeframe::M30] {
+            let step = tf.seconds();
+            let base = (now - 3 * step).div_euclid(step) * step;
+            let b1 = Bar::new(base, 100.0, 101.0, 99.0, 100.5, 10.0);
+            let b2 = Bar::new(base + step, 100.5, 102.0, 100.0, 101.5, 12.0);
+            cache.store_bybit_btc_for_tf(tf, &[b1, b2]).unwrap();
+            let loaded = cache.load("BTCUSDT", tf, 10).unwrap();
+            assert_eq!(loaded.len(), 2, "expected 2 bars for {tf}");
+            assert_eq!(loaded[0].ts, base);
+            assert_eq!(loaded[1].ts, base + step);
+        }
+    }
 
     #[test]
     fn store_and_load_recent() {

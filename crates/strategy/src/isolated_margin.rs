@@ -213,10 +213,10 @@ pub fn bankruptcy_price(
         PositionSide::Long => position.entry_price - collateral / position.quantity,
         PositionSide::Short => position.entry_price + collateral / position.quantity,
     };
-    if positive(price) {
-        Ok(price)
-    } else {
-        Err(AccountingError::InvalidResult)
+    match position.side {
+        PositionSide::Long if price.is_finite() => Ok(price.max(0.0)),
+        PositionSide::Short if positive(price) => Ok(price),
+        _ => Err(AccountingError::InvalidResult),
     }
 }
 
@@ -247,10 +247,10 @@ pub fn liquidation_price(
             (e * q + im + extra + ded) / denom
         }
     };
-    if positive(price) {
-        Ok(price)
-    } else {
-        Err(AccountingError::InvalidResult)
+    match position.side {
+        PositionSide::Long if price.is_finite() => Ok(price.max(0.0)),
+        PositionSide::Short if positive(price) => Ok(price),
+        _ => Err(AccountingError::InvalidResult),
     }
 }
 

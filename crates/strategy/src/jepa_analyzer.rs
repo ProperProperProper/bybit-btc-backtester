@@ -57,17 +57,31 @@ pub struct JepaBarTag {
     pub prediction_error: f64,
     pub ema_slope: f64,
     pub atr_pct: f64,
+    #[serde(default)]
+    pub weak_candle: bool,
+    #[serde(default)]
+    pub candle_conviction_score: f64,
+    #[serde(default)]
+    pub adaptive_conviction_floor: f64,
+    #[serde(default)]
+    pub body_ratio: f64,
+    #[serde(default)]
+    pub range_atr: f64,
+    #[serde(default)]
+    pub rel_volume: f64,
 }
 
 impl JepaBarTag {
-    /// Hard rule: NEVER allow SHORT entries during an uptrend (`TrendingUp` or positive EMA slope).
+    /// Hard rule: NEVER allow SHORT entries during an uptrend (`TrendingUp` or positive EMA slope)
+    /// or on a weak candle.
     pub fn allows_short_entry(&self) -> bool {
-        self.regime.allows_short_entry() && self.ema_slope <= 0.0
+        !self.weak_candle && self.regime.allows_short_entry() && self.ema_slope <= 0.0
     }
 
-    /// Hard rule: NEVER allow LONG entries during a downtrend (`TrendingDown` or negative EMA slope).
+    /// Hard rule: NEVER allow LONG entries during a downtrend (`TrendingDown` or negative EMA slope)
+    /// or on a weak candle.
     pub fn allows_long_entry(&self) -> bool {
-        self.regime.allows_long_entry() && self.ema_slope >= 0.0
+        !self.weak_candle && self.regime.allows_long_entry() && self.ema_slope >= 0.0
     }
 }
 
@@ -211,12 +225,27 @@ pub fn tag_candles_jepa(candles: &[Bar]) -> Vec<JepaBarTag> {
             JepaRegime::MeanReverting
         };
 
+        let regime_tightening = match regime {
+            JepaRegime::HighVolChop => 0.12,
+            JepaRegime::TrendingUp | JepaRegime::TrendingDown => {
+                if prediction_error > 1.25 { 0.05 } else { -0.05 }
+            }
+            JepaRegime::MeanReverting => 0.0,
+        };
+        let conviction = crate::signals::assess_candle_conviction(candles, i, regime_tightening);
+
         tags.push(JepaBarTag {
             ts: b.ts,
             regime,
             prediction_error,
             ema_slope,
             atr_pct,
+            weak_candle: conviction.is_weak,
+            candle_conviction_score: conviction.score,
+            adaptive_conviction_floor: conviction.adaptive_floor,
+            body_ratio: conviction.body_ratio,
+            range_atr: conviction.range_atr,
+            rel_volume: conviction.rel_volume,
         });
     }
 
@@ -454,60 +483,7 @@ pub fn update_strategy_bag(
     }
     let json = serde_json::to_string_pretty(&bag).map_err(|e| format!("serialize bag: {e}"))?;
     fs::write(path, json).map_err(|e| format!("write bag: {e}"))?;
-    let jsonl_path = path.with_extension("jsonl");
-    export_llm_training_jsonl(&bag.entries, &jsonl_path)?;
     Ok(bag)
-}
-
-/// Exports learned strategy entries as chat-tuning JSONL (`messages`: system, user, assistant).
-pub fn export_llm_training_jsonl(bag: &[LearnedStrategyEntry], path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create jsonl dir: {e}"))?;
-    }
-
-    let system_prompt = "You are a quantitative BTC-USDT strategy analyst using JEPA regime tags and anomaly scores to recommend risk and parameter improvements. Hard rules: NEVER recommend or permit SHORT entries during a Trending Up / bullish uptrend regime, and NEVER recommend or permit LONG entries during a Trending Down / bearish downtrend regime.";
-    let mut lines = Vec::with_capacity(bag.len());
-
-    for entry in bag {
-        let user_content = format!(
-            "Strategy hash: {} | Run ID: {} | Candidate: {}\nPerformance: return={:.2}%, win_rate={:.2}%, max_drawdown={:.2}%\nParams: {}",
-            entry.strategy_hash,
-            entry.run_id,
-            entry.winning_candidate_id,
-            entry.total_return_pct,
-            entry.win_rate * 100.0,
-            entry.max_drawdown * 100.0,
-            serde_json::to_string(&entry.params).unwrap_or_default()
-        );
-
-        let assistant_content = match &entry.improvement {
-            Some(imp) => {
-                let imp_json = serde_json::to_string(imp)
-                    .map_err(|e| format!("serialize improvement: {e}"))?;
-                format!("{imp_json}\n\nRationale: {}", imp.reason)
-            }
-            None => "null\n\nRationale: No regime-specific improvement required.".to_string(),
-        };
-
-        let record = serde_json::json!({
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_content },
-                { "role": "assistant", "content": assistant_content }
-            ]
-        });
-        let line =
-            serde_json::to_string(&record).map_err(|e| format!("serialize jsonl record: {e}"))?;
-        lines.push(line);
-    }
-
-    let content = if lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", lines.join("\n"))
-    };
-    fs::write(path, content).map_err(|e| format!("write jsonl: {e}"))?;
-    Ok(())
 }
 
 /// Estimates JEPA distributional regime uncertainty over the trailing `lookback`
