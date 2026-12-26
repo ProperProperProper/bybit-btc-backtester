@@ -252,7 +252,7 @@ fn score_combined_report(
     } else {
         100.0
     };
-    let risk_adjusted = total_return_pct / max_drawdown.max(1.0);
+    let risk_adjusted = total_return_pct / max_drawdown.max(5.0);
     if !risk_adjusted.is_finite() {
         return None;
     }
