@@ -78,8 +78,8 @@ impl Default for StagedResearchConfig {
     fn default() -> Self {
         Self {
             seed: 0x5EED_4C7B_2026_0004,
-            candidates_per_stage: 128,
-            finalists_per_stage: 8,
+            candidates_per_stage: 256,
+            finalists_per_stage: 12,
             capital: 100.0,
             allocation: 0.95,
             slippage_bps: tr_data::BACKTEST_SLIPPAGE_BPS,
